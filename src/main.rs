@@ -4,6 +4,8 @@ mod edge;
 mod input;
 mod network;
 mod pair;
+#[cfg(target_os = "macos")]
+mod permissions;
 mod ui;
 mod update;
 mod wire;
@@ -28,6 +30,16 @@ fn main() -> Result<()> {
         return ui::open();
     }
     if a[1] == "--session" {
+        #[cfg(target_os = "macos")]
+        {
+            use objc2::MainThreadMarker;
+            use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+            let main = MainThreadMarker::new().context("后台会话必须从主线程启动")?;
+            let worker = NSApplication::sharedApplication(main);
+            if !worker.setActivationPolicy(NSApplicationActivationPolicy::Prohibited) {
+                eprintln!("macOS 未能隐藏后台会话的 Dock 图标");
+            }
+        }
         use std::io::Read;
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;

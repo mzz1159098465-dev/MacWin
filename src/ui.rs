@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+use crate::permissions::{self, Missing, Settings};
 use crate::{
     network::{self, Shared, State},
     pair::Config,
@@ -6,6 +8,8 @@ use crate::{
 use anyhow::{Context, Result};
 use eframe::egui::{self, Color32, RichText, ViewportCommand as View};
 use semver::Version;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 use std::{
     process::ChildStdin,
     sync::{Arc, Mutex, mpsc},
@@ -158,6 +162,8 @@ pub fn open() -> Result<()> {
         online: false,
         can_control: false,
         take_control: false,
+        #[cfg(target_os = "macos")]
+        input_permission_blocked: false,
         active,
         ip,
         generation: 0,
@@ -221,6 +227,10 @@ pub fn open() -> Result<()> {
                 update_open: false,
                 updater: UpdateView::Idle,
                 update_exit: None,
+                #[cfg(target_os = "macos")]
+                input_permissions: None,
+                #[cfg(target_os = "macos")]
+                permission_request: None,
             }))
         }),
     )
@@ -235,6 +245,10 @@ struct App {
     update_open: bool,
     updater: UpdateView,
     update_exit: Option<ChildStdin>,
+    #[cfg(target_os = "macos")]
+    input_permissions: Option<(bool, Missing, Instant)>,
+    #[cfg(target_os = "macos")]
+    permission_request: Option<mpsc::Receiver<Result<()>>>,
 }
 
 enum UpdateView {
@@ -366,6 +380,8 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(650));
         let shared = self.state.clone();
         let mut s = shared.lock().unwrap();
+        #[cfg(target_os = "macos")]
+        self.refresh_input_permissions(&mut s);
         let frame = egui::Frame::central_panel(&ctx.style()).inner_margin(20);
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -454,6 +470,87 @@ impl App {
                 Err(e) => self.updater = UpdateView::Failed(format!("{e:#}")),
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn refresh_input_permissions(&mut self, s: &mut State) {
+        if self
+            .permission_request
+            .as_ref()
+            .is_some_and(|task| !matches!(task.try_recv(), Err(mpsc::TryRecvError::Empty)))
+        {
+            self.permission_request = None;
+        }
+        if !s.cfg.input {
+            self.input_permissions = None;
+            return;
+        }
+        if self.input_permissions.is_some_and(|(role, _, time)| {
+            role == s.cfg.client && time.elapsed() < Duration::from_secs(1)
+        }) {
+            return;
+        }
+        let missing = permissions::missing(s.cfg.client);
+        self.input_permissions = Some((s.cfg.client, missing, Instant::now()));
+        // A receiver negotiates without input while untrusted. Renew the connection after approval.
+        if !missing.any() && s.input_permission_blocked && s.active && !s.cfg.client {
+            s.change(true);
+        }
+    }
+
+    fn request_input_permissions(&mut self, ctx: &egui::Context, s: &State) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let controller = s.cfg.client;
+            let missing = permissions::missing(controller);
+            self.input_permissions = Some((controller, missing, Instant::now()));
+            if missing.any() && self.permission_request.is_none() {
+                self.permission_request = Some(in_background(ctx, move || {
+                    permissions::request(controller);
+                    Ok(())
+                }));
+            }
+            !missing.any() && !s.input_permission_blocked
+        }
+        #[cfg(windows)]
+        {
+            let _ = (ctx, s);
+            true
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn input_permission_controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, s: &mut State) {
+        if !s.cfg.input {
+            return;
+        }
+        let Some((_, missing, _)) = self.input_permissions else {
+            return;
+        };
+        if !missing.any() && !s.input_permission_blocked {
+            return;
+        }
+        ui.separator();
+        ui.label(if missing.any() {
+            "macOS 尚未授权键鼠共享。"
+        } else {
+            "系统设置已开启，请退出并重新打开 MacWin 以应用授权。"
+        });
+        ui.horizontal_wrapped(|ui| {
+            if missing.any() && ui.button("请求权限").clicked() {
+                self.request_input_permissions(ctx, s);
+            }
+            for (label, destination) in [
+                ("打开输入监控", Settings::InputMonitoring),
+                ("打开辅助功能", Settings::Accessibility),
+            ] {
+                if ui.button(label).clicked()
+                    && let Err(error) = destination.open()
+                {
+                    s.error = format!("打开系统设置失败 {error:#}");
+                }
+            }
+        });
     }
 
     fn content(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, s: &mut State) {
@@ -608,7 +705,11 @@ impl App {
                         ui.selectable_value(&mut s.cfg.right, true, "右");
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if s.online && s.can_control && ui.add(action("控制对方")).clicked() {
+                        if s.online
+                            && s.can_control
+                            && ui.add(action("控制对方")).clicked()
+                            && self.request_input_permissions(ctx, s)
+                        {
                             s.take_control = true;
                         }
                         if paired && ui.small_button("解除配对").clicked() {
@@ -621,7 +722,9 @@ impl App {
         card(ui, |ui| {
             ui.strong("共享与启动");
             ui.horizontal(|ui| {
-                ui.checkbox(&mut s.cfg.input, "键鼠");
+                if ui.checkbox(&mut s.cfg.input, "键鼠").changed() && s.cfg.input {
+                    self.request_input_permissions(ctx, s);
+                }
                 ui.checkbox(&mut s.cfg.clip, "文字和截图");
                 ui.checkbox(&mut s.cfg.files, "文件和文件夹");
             });
@@ -641,6 +744,8 @@ impl App {
                     }
                 }
             });
+            #[cfg(target_os = "macos")]
+            self.input_permission_controls(ctx, ui, s);
         });
         if before != (s.cfg.client, s.cfg.flags(), s.cfg.right) {
             let active = s.cfg.flags() != 0 && if paired { s.active } else { !s.cfg.client };

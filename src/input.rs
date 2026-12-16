@@ -162,7 +162,8 @@ fn map(k: K) -> Option<Key> {
         K::ArrowRight => RightArrow,
         K::ShiftLeft | K::ShiftRight => Shift,
         K::AltLeft | K::AltRight => Alt,
-        K::ControlLeft | K::ControlRight | K::SuperLeft | K::SuperRight => {
+        K::SuperLeft | K::SuperRight => Meta,
+        K::ControlLeft | K::ControlRight => {
             if cfg!(windows) {
                 Meta
             } else {

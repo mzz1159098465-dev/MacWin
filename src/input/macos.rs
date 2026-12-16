@@ -114,10 +114,21 @@ impl Drop for BackgroundCursor {
     }
 }
 
+const MODIFIERS: [(Flags, Key); 4] = [
+    (Flags::CGEventFlagShift, Key::Shift),
+    (Flags::CGEventFlagAlternate, Key::Alt),
+    (Flags::CGEventFlagControl, Key::Control),
+    (Flags::CGEventFlagCommand, Key::Meta),
+];
+
+fn modifier_states(flags: Flags) -> [(Key, bool); MODIFIERS.len()] {
+    MODIFIERS.map(|(mask, key)| (key, flags.intersects(mask)))
+}
+
 struct Capture {
     started: Instant,
     scroll: f64,
-    modifiers: [bool; 3],
+    modifiers: [bool; MODIFIERS.len()],
     _background_cursor: BackgroundCursor,
 }
 
@@ -133,7 +144,7 @@ impl Capture {
         Ok(Self {
             started: Instant::now(),
             scroll: 0.,
-            modifiers: [false; 3],
+            modifiers: [false; MODIFIERS.len()],
             _background_cursor: background_cursor,
         })
     }
@@ -197,19 +208,10 @@ impl State {
     }
 
     fn modifiers(&mut self, flags: Flags) {
-        let keys = [
-            (Flags::CGEventFlagShift, Key::Shift),
-            (Flags::CGEventFlagAlternate, Key::Alt),
-            (
-                Flags::CGEventFlagCommand | Flags::CGEventFlagControl,
-                Key::Control,
-            ),
-        ];
-        for (i, (mask, key)) in keys.into_iter().enumerate() {
+        for (i, (key, pressed)) in modifier_states(flags).into_iter().enumerate() {
             let Some(capture) = &mut self.capture else {
                 return;
             };
-            let pressed = flags.intersects(mask);
             if pressed != capture.modifiers[i] {
                 capture.modifiers[i] = pressed;
                 self.send(Some(Token::Key(key, direction(pressed))));
@@ -377,6 +379,9 @@ pub(super) fn control(mut lane: Lane, right: bool, remote: (i32, i32)) -> Result
     run_loop.add_source(&source, mode);
     let port = tap.as_concrete_TypeRef();
     unsafe { CGEventTapEnable(port, true) };
+    if unsafe { CGEventTapIsEnabled(port) } {
+        println!("input_ready");
+    }
     while !writer.is_finished() && !state.borrow().failed {
         if !unsafe { CGEventTapIsEnabled(port) } {
             state.borrow_mut().return_home();
@@ -386,6 +391,7 @@ pub(super) fn control(mut lane: Lane, right: bool, remote: (i32, i32)) -> Result
                 thread::sleep(Duration::from_secs(1));
                 continue;
             }
+            println!("input_ready");
         }
         state.borrow_mut().poll_edge();
         CFRunLoop::run_in_mode(mode, Duration::from_millis(8), false);
@@ -465,4 +471,37 @@ fn physical_key(code: i64) -> Option<K> {
         0x7e => K::ArrowUp,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_forwards_windows_key_independently_of_control() {
+        assert_eq!(
+            modifier_states(Flags::CGEventFlagCommand),
+            [
+                (Key::Shift, false),
+                (Key::Alt, false),
+                (Key::Control, false),
+                (Key::Meta, true)
+            ]
+        );
+        assert_eq!(
+            modifier_states(Flags::CGEventFlagControl),
+            [
+                (Key::Shift, false),
+                (Key::Alt, false),
+                (Key::Control, true),
+                (Key::Meta, false)
+            ]
+        );
+        let flags = Flags::CGEventFlagCommand | Flags::CGEventFlagControl;
+        assert_eq!(
+            modifier_states(flags)[2..],
+            [(Key::Control, true), (Key::Meta, true)]
+        );
+        assert_eq!(physical_key(0x0f).and_then(map), Some(Key::Unicode('r')));
+    }
 }
