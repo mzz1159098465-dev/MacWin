@@ -179,6 +179,7 @@ pub fn open() -> Result<()> {
         local: String::new(),
         status: status.into(),
         online: false,
+        input_pending: false,
         #[cfg(target_os = "macos")]
         input_permission_blocked: false,
         active,
@@ -582,7 +583,11 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("MacWin").strong().size(25.).color(INK));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let fill = if s.online {
+                let pending = s.input_pending;
+                #[cfg(target_os = "macos")]
+                let pending = pending || (s.cfg.input && s.input_permission_blocked);
+                let ready = s.online && !pending;
+                let fill = if ready {
                     Color32::from_rgb(232, 245, 236)
                 } else {
                     Color32::from_rgb(234, 234, 238)
@@ -593,17 +598,15 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(9, 4))
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new(if s.online {
+                            RichText::new(if ready {
                                 "●  已连接"
+                            } else if s.online {
+                                "○  键鼠未就绪"
                             } else {
                                 "○  未连接"
                             })
                             .small()
-                            .color(if s.online {
-                                GREEN
-                            } else {
-                                MUTED
-                            }),
+                            .color(if ready { GREEN } else { MUTED }),
                         );
                     });
             });

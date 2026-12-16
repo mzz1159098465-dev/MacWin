@@ -28,6 +28,7 @@ pub struct State {
     pub local: String,
     pub status: String,
     pub online: bool,
+    pub input_pending: bool,
     #[cfg(target_os = "macos")]
     pub input_permission_blocked: bool,
     pub active: bool,
@@ -280,6 +281,7 @@ fn connect(
         lane.put(1)?
     }
     session.expect("online")?;
+    let mut watch = InputWatch::new(flags, Instant::now());
     {
         let mut st = s.lock().unwrap();
         ensure!(g == st.generation);
@@ -294,6 +296,7 @@ fn connect(
             features.push("文件")
         }
         st.status = format!("共享中 · {}", features.join(" / "));
+        st.input_pending = st.cfg.input && (flags & 1 == 0 || watch.is_some());
         st.online = true;
         st.ip = ip.to_string();
         if let Some(peer) = st.cfg.peer.as_mut()
@@ -306,7 +309,18 @@ fn connect(
     loop {
         for _ in 0..10 {
             current(s, g)?;
-            if let Ok(note) = session.rx.try_recv() {
+            while let Ok(note) = session.rx.try_recv() {
+                if let Some(watch) = &mut watch {
+                    if note == "input_alive" {
+                        watch.last = Instant::now();
+                        let mut st = s.lock().unwrap();
+                        if st.generation == g {
+                            st.input_pending = false;
+                        }
+                        continue;
+                    }
+                    ensure!(note != "input_lost", "键鼠通道应答中断");
+                }
                 let mut st = s.lock().unwrap();
                 if st.generation == g {
                     #[cfg(target_os = "macos")]
@@ -332,13 +346,33 @@ fn connect(
                     .into();
                 }
             }
-            ensure!(session.child.try_wait()?.is_none(), "请检查系统权限");
+            if let Some(watch) = &watch {
+                watch.check(Instant::now())?;
+            }
+            ensure!(session.child.try_wait()?.is_none(), "共享进程已停止");
             thread::sleep(Duration::from_millis(100));
         }
         lane.put(1)?;
         ensure!(lane.number()? == 1);
     }
 }
+// 由父进程监督。即使子进程卡在系统输入调用，控制连接仍正常，也能重建会话。
+struct InputWatch {
+    last: Instant,
+}
+impl InputWatch {
+    fn new(flags: u8, now: Instant) -> Option<Self> {
+        (flags & pair::INPUT_HEARTBEAT != 0).then_some(Self { last: now })
+    }
+    fn check(&self, now: Instant) -> Result<()> {
+        ensure!(
+            now.duration_since(self.last) < Duration::from_secs(6),
+            "键鼠通道无响应"
+        );
+        Ok(())
+    }
+}
+
 struct Session {
     child: Child,
     rx: mpsc::Receiver<String>,
@@ -391,4 +425,17 @@ fn discovery_filter() {
     assert!(packet(&data[..10], [1; 16]).is_none());
     assert!(lan(Ipv4Addr::new(192, 168, 1, 10)));
     assert!(!lan(Ipv4Addr::new(8, 8, 8, 8)));
+}
+
+#[test]
+fn stalled_input_expires_independently_of_control() {
+    let start = Instant::now();
+    for flags in [2, 6, 7, 7 | pair::CONTROL_END] {
+        assert!(InputWatch::new(flags, start).is_none());
+    }
+    let mut watch = InputWatch::new(7 | pair::INPUT_HEARTBEAT, start).unwrap();
+    assert!(watch.check(start + Duration::from_secs(5)).is_ok());
+    watch.last = start + Duration::from_secs(4);
+    assert!(watch.check(start + Duration::from_secs(6)).is_ok());
+    assert!(watch.check(start + Duration::from_secs(10)).is_err());
 }

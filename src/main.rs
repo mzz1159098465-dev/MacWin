@@ -139,10 +139,13 @@ fn session(
                 std::process::exit(1)
             }
         });
+        if flags & pair::INPUT_HEARTBEAT != 0 {
+            input.timeout(std::time::Duration::from_secs(5))?;
+        }
         if client {
-            input::control(input, side, managed, flags & pair::CONTROL_END != 0)
+            input::control(input, side, managed, flags)
         } else {
-            input::accept(input, flags & pair::CONTROL_END != 0)
+            input::accept(input, flags)
         }
     } else {
         clip::run(fast, bulk, flags)

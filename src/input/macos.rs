@@ -157,16 +157,32 @@ impl Drop for Capture {
     }
 }
 
+enum Outgoing {
+    Input(Option<Token>),
+    Ping,
+}
+
 struct State {
     mouse: Pointer,
     edge: Edge,
     capture: Option<Capture>,
-    outgoing: SyncSender<Option<Token>>,
+    outgoing: SyncSender<Outgoing>,
+    next_ping: Option<Instant>,
     failed: bool,
 }
 
 impl State {
+    fn tick(&mut self) {
+        let now = Instant::now();
+        if self.next_ping.is_some_and(|next| now >= next) {
+            self.next_ping = Some(now + super::INTERVAL);
+            self.enqueue(Outgoing::Ping);
+        }
+    }
     fn send(&mut self, token: Option<Token>) {
+        self.enqueue(Outgoing::Input(token));
+    }
+    fn enqueue(&mut self, token: Outgoing) {
         // 事件回调不等网络发送，以免系统因超时禁用输入过滤器。
         if self.outgoing.try_send(token).is_err() {
             self.failed = true;
@@ -324,6 +340,7 @@ pub(super) fn control(
     right: bool,
     remote: (i32, i32),
     notify_end: bool,
+    monitor: Option<thread::JoinHandle<()>>,
 ) -> Result<()> {
     let mouse = Pointer::new()?;
     let local = mouse.main_display()?;
@@ -335,7 +352,10 @@ pub(super) fn control(
             ..Default::default()
         };
         for token in tokens {
-            pressed.send(&mut lane, token)?;
+            match token {
+                Outgoing::Input(token) => pressed.send(&mut lane, token)?,
+                Outgoing::Ping => lane.write_blob(&[])?,
+            }
         }
         pressed.send(&mut lane, None)
     });
@@ -344,6 +364,7 @@ pub(super) fn control(
         edge: Edge::new(right, local, remote),
         capture: None,
         outgoing,
+        next_ping: monitor.is_some().then(Instant::now),
         failed: false,
     });
     let mask = INPUT_EVENTS
@@ -363,8 +384,18 @@ pub(super) fn control(
         };
         (!port.is_null()).then(|| unsafe { CFMachPort::wrap_under_create_rule(port) })
     };
+    let lost = || {
+        monitor
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+    };
     let mut announced = false;
     let tap = loop {
+        state.borrow_mut().tick();
+        anyhow::ensure!(
+            !lost() && !writer.is_finished() && !state.borrow().failed,
+            "键鼠发送已停止"
+        );
         // Quartz can silently drop keyboard bits from a mixed mask when permission is missing.
         if let Some(keyboard) = create_tap(1u64 << Event::KeyDown as u32) {
             unsafe { CGEventTapEnable(keyboard.as_concrete_TypeRef(), false) };
@@ -390,7 +421,8 @@ pub(super) fn control(
     if unsafe { CGEventTapIsEnabled(port) } {
         println!("input_ready");
     }
-    while !writer.is_finished() && !state.borrow().failed {
+    while !lost() && !writer.is_finished() && !state.borrow().failed {
+        state.borrow_mut().tick();
         if !unsafe { CGEventTapIsEnabled(port) } {
             state.borrow_mut().return_home();
             unsafe { CGEventTapEnable(port, true) };
@@ -409,6 +441,11 @@ pub(super) fn control(
     let mut state = state.into_inner();
     state.return_home();
     drop(state);
+    // 先释放本机指针，再通知父进程回收会话。
+    if lost() {
+        println!("input_lost");
+        return Err(anyhow!("键鼠通道应答中断"));
+    }
     writer.join().map_err(|_| anyhow!("键鼠发送线程退出"))??;
     Err(anyhow!("键鼠发送队列已满"))
 }

@@ -130,7 +130,28 @@ impl PressedInputs {
     }
 }
 
-pub fn accept(mut lane: Lane, _explicit_end: bool) -> Result<()> {
+const INTERVAL: Duration = Duration::from_secs(1);
+
+// 空帧与释放按键的 JSON null 不同。仅在协商成功后发送。
+// 应答沿反向加密流返回，不阻塞鼠标事件发送。
+fn next_input(lane: &mut Lane, heartbeat: bool, sequence: &mut u64) -> Result<Option<Vec<u8>>> {
+    let frame = lane.blob(512)?;
+    if heartbeat && frame.is_empty() {
+        *sequence += 1;
+        lane.put(*sequence)?;
+        return Ok(None);
+    }
+    Ok(Some(frame))
+}
+
+fn read_ack(lane: &mut Lane, expected: u64) -> Result<()> {
+    anyhow::ensure!(lane.number()? == expected, "键鼠心跳序号异常");
+    Ok(())
+}
+
+pub fn accept(mut lane: Lane, flags: u8) -> Result<()> {
+    let heartbeat = flags & crate::pair::INPUT_HEARTBEAT != 0;
+    let mut sequence = 0;
     eprintln!("已允许配对电脑控制本机，Ctrl+C 停止");
     let mut sink = Enigo::new(&Default::default())?;
     let (w, h) = sink.main_display()?;
@@ -138,10 +159,14 @@ pub fn accept(mut lane: Lane, _explicit_end: bool) -> Result<()> {
     lane.put(h as u64)?;
     let mut pressed = PressedInputs::default();
     #[cfg(windows)]
-    let cursor = cursor::Fallback::start(_explicit_end);
+    let cursor = cursor::Fallback::start(flags & crate::pair::CONTROL_END != 0);
     let result = (|| -> Result<()> {
         loop {
-            let token = serde_json::from_slice(&lane.blob(512)?)?;
+            let Some(frame) = next_input(&mut lane, heartbeat, &mut sequence)? else {
+                println!("input_alive");
+                continue;
+            };
+            let token = serde_json::from_slice(&frame)?;
             #[cfg(windows)]
             let change = match &token {
                 Some(Token::MoveMouse(..)) => Some(true),
@@ -259,12 +284,27 @@ fn grab(win: &Window, managed: bool) -> bool {
 }
 
 #[allow(deprecated)]
-pub fn control(mut lane: Lane, side: Option<bool>, managed: bool, notify_end: bool) -> Result<()> {
+pub fn control(mut lane: Lane, side: Option<bool>, managed: bool, flags: u8) -> Result<()> {
+    let notify_end = flags & crate::pair::CONTROL_END != 0;
+    let heartbeat = flags & crate::pair::INPUT_HEARTBEAT != 0;
     let remote = (lane.number()? as i32, lane.number()? as i32);
     anyhow::ensure!(remote.0 >= 32 && remote.1 >= 32);
+    let monitor = if heartbeat {
+        let mut replies = lane.reader()?;
+        Some(std::thread::spawn(move || {
+            for n in 1.. {
+                if read_ack(&mut replies, n).is_err() {
+                    break;
+                }
+                println!("input_alive");
+            }
+        }))
+    } else {
+        None
+    };
     #[cfg(target_os = "macos")]
     if managed && let Some(right) = side {
-        return macos::control(lane, right, remote, notify_end);
+        return macos::control(lane, right, remote, notify_end, monitor);
     }
     let mut auto = if let Some(right) = side {
         #[cfg(target_os = "macos")]
@@ -296,7 +336,27 @@ pub fn control(mut lane: Lane, side: Option<bool>, managed: bool, notify_end: bo
         notify_end,
         ..Default::default()
     };
+    let mut next_ping = Instant::now();
     events.run(move |event, target| {
+        if heartbeat && matches!(event, Event::AboutToWait) {
+            if monitor
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+            {
+                println!("input_lost");
+                target.exit();
+                return;
+            }
+            let now = Instant::now();
+            if now >= next_ping {
+                if lane.write_blob(&[]).is_err() {
+                    target.exit();
+                    return;
+                }
+                next_ping = now + INTERVAL;
+            }
+            target.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next_ping));
+        }
         let active = active_since.is_some();
         let dir = |state| {
             if state == ElementState::Pressed {
@@ -340,7 +400,9 @@ pub fn control(mut lane: Lane, side: Option<bool>, managed: bool, notify_end: bo
                     return;
                 }
                 active_since = Some(Instant::now());
-                target.set_control_flow(winit::event_loop::ControlFlow::Wait);
+                if !heartbeat {
+                    target.set_control_flow(winit::event_loop::ControlFlow::Wait);
+                }
                 Some(Token::MoveMouse(x, y, Coordinate::Abs))
             }
             Event::WindowEvent { event, .. } => match event {
@@ -474,6 +536,35 @@ pub fn control(mut lane: Lane, side: Option<bool>, managed: bool, notify_end: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heartbeat_preserves_order_and_detects_silent_peer() -> Result<()> {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let t =
+            std::thread::spawn(move || Lane::open(listener.accept()?.0, &[7; 32], false, b"input"));
+        let mut tx = Lane::open(TcpStream::connect(addr)?, &[7; 32], true, b"input")?;
+        let mut rx = t.join().unwrap()?;
+        rx.timeout(Duration::from_secs(3))?;
+        rx.put(1920)?;
+        rx.put(1080)?;
+        assert_eq!((tx.number()?, tx.number()?), (1920, 1080));
+        let mut ack = tx.reader()?;
+        ack.timeout(Duration::from_secs(2))?;
+        let mut seq = 0;
+        for n in 1..=3 {
+            tx.write_blob(b"null")?;
+            tx.write_blob(&[])?;
+            assert_eq!(next_input(&mut rx, true, &mut seq)?.unwrap(), b"null");
+            assert!(next_input(&mut rx, true, &mut seq)?.is_none());
+            read_ack(&mut ack, n)?;
+        }
+        tx.write_blob(&[])?;
+        ack.timeout(Duration::from_millis(150))?;
+        assert!(read_ack(&mut ack, 4).is_err());
+        Ok(())
+    }
 
     #[test]
     fn only_negotiated_receivers_get_end_marker() -> Result<()> {
