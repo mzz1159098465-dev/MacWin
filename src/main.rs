@@ -1,6 +1,10 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod clip;
 mod edge;
 mod input;
+mod network;
+mod pair;
+mod ui;
 mod wire;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -12,6 +16,22 @@ use wire::Lane;
 
 fn main() -> Result<()> {
     let a: Vec<_> = env::args().collect();
+    if a.len() == 1 || a[1].starts_with("-psn_") {
+        return ui::open();
+    }
+    if a[1] == "--session" {
+        use std::io::Read;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        let (c, flags): (pair::Config, u8) = serde_json::from_str(&line)?;
+        let peer = c.peer.context("未配对")?;
+        // 配置走匿名管道，父进程退出时立即结束共享。
+        thread::spawn(|| {
+            let _ = std::io::stdin().read(&mut [0]);
+            std::process::exit(0)
+        });
+        return session(c.client, peer.ip, Some(c.right), peer.key, flags, true);
+    }
     if a.get(1).map(String::as_str) == Some("key") {
         let mut key = [0; 32];
         getrandom::fill(&mut key).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -41,11 +61,25 @@ fn main() -> Result<()> {
         env::var("MACWIN_KEY").context("请设置 MACWIN_KEY")?.trim(),
         &mut key,
     )?;
+    session(client, peer, side, key, 6 | control as u8, false)
+}
+fn session(
+    client: bool,
+    peer: Ipv4Addr,
+    side: Option<bool>,
+    key: [u8; 32],
+    flags: u8,
+    managed: bool,
+) -> Result<()> {
+    let control = flags & 1 != 0;
     let listener = if client {
         None
     } else {
         Some(TcpListener::bind(("0.0.0.0", 47831))?)
     };
+    if managed && !client {
+        println!("ready");
+    }
     let mut session = vec![0, control as u8, 2];
     let mut lanes = Vec::new();
     for id in 0..(2 + control as u8) {
@@ -57,7 +91,7 @@ fn main() -> Result<()> {
                 }
             }
         } else {
-            TcpStream::connect((peer, 47831))?
+            TcpStream::connect_timeout(&(peer, 47831).into(), std::time::Duration::from_secs(4))?
         };
         session[0] = id;
         let mut lane = Lane::open(socket, &key, client, &session)?;
@@ -74,11 +108,14 @@ fn main() -> Result<()> {
         lanes.push(lane);
     }
     drop(listener);
+    if managed {
+        println!("online");
+    }
     let fast = lanes.remove(0);
     let bulk = lanes.remove(0);
     if let Some(input) = lanes.pop() {
         thread::spawn(move || {
-            if let Err(e) = clip::run(fast, bulk) {
+            if let Err(e) = clip::run(fast, bulk, flags) {
                 eprintln!("{e:#}");
                 std::process::exit(1)
             }
@@ -89,6 +126,6 @@ fn main() -> Result<()> {
             input::accept(input)
         }
     } else {
-        clip::run(fast, bulk)
+        clip::run(fast, bulk, flags)
     }
 }

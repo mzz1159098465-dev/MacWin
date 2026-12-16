@@ -1,9 +1,17 @@
 [package]
 name = "macwin"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts","glow"] }
+serde = { version = "1", features = ["derive"] }
+if-addrs = "0.13"
+directories = "6"
+tray-icon = "0.20"
+auto-launch = "0.5"
+font-kit = "0.14"
+hostname = "0.4"
 anyhow = "1"
 winit = "0.30"
 enigo = {version="0.3", features=["serde"]}

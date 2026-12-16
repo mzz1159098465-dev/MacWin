@@ -49,12 +49,14 @@ fn valid(name: &str) -> bool {
         && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
         && !name.chars().any(char::is_control)
 }
-fn capture(c: &mut Clipboard) -> Result<Clip> {
+fn capture(c: &mut Clipboard, flags: u8) -> Result<Clip> {
     if let Ok(paths) = c.get().file_list()
         && !paths.is_empty()
     {
+        ensure!(flags & 4 != 0, "未开启文件共享");
         return Ok(Clip::Files(paths, None));
     }
+    ensure!(flags & 2 != 0, "未开启剪贴板");
     if let Ok(i) = c.get_image() {
         ensure!(i.bytes.len() <= MAX);
         return Ok(Clip::Image(i));
@@ -82,13 +84,25 @@ fn send(l: &mut Lane, id: u64, item: Clip) -> Result<()> {
                 l.put(id)?;
                 plan.send(l)?;
             }
-            Err(e) => eprintln!("已跳过文件批次 {e:#}"),
+            Err(e) => {
+                eprintln!("已跳过文件批次 {e:#}");
+                println!("skipped");
+            }
         },
     }
     Ok(())
 }
+#[cfg(test)]
 fn receive(l: &mut Lane) -> Result<Clip> {
-    Ok(match l.number()? {
+    receive_allowed(l, 6)
+}
+fn receive_allowed(l: &mut Lane, flags: u8) -> Result<Clip> {
+    let kind = l.number()?;
+    ensure!(
+        flags & if kind == 3 { 4 } else { 2 } != 0,
+        "未授权的共享类型"
+    );
+    Ok(match kind {
         0 => Clip::Text(String::from_utf8(l.blob(4 << 20)?)?),
         1 => {
             let w = l.number()? as usize;
@@ -114,7 +128,7 @@ fn worker(f: impl FnOnce() -> Result<()> + Send + 'static) {
         }
     });
 }
-pub fn run(fast: Lane, bulk: Lane) -> Result<()> {
+pub fn run(fast: Lane, bulk: Lane, flags: u8) -> Result<()> {
     let (tx, rx) = sync_channel(2);
     let mut jobs = Vec::new();
     for mut writer in [fast, bulk] {
@@ -123,7 +137,7 @@ pub fn run(fast: Lane, bulk: Lane) -> Result<()> {
         worker(move || {
             loop {
                 let id = reader.number()?;
-                tx.send((id, receive(&mut reader)?))?;
+                tx.send((id, receive_allowed(&mut reader, flags)?))?;
             }
         });
         let (out, input) = sync_channel(1);
@@ -135,12 +149,18 @@ pub fn run(fast: Lane, bulk: Lane) -> Result<()> {
             }
         });
     }
-    watch(rx, jobs)
+    watch(rx, flags, jobs)
 }
 fn watch(
     rx: Receiver<(u64, Clip)>,
+    flags: u8,
     jobs: Vec<std::sync::mpsc::SyncSender<(u64, Clip)>>,
 ) -> Result<()> {
+    if flags & 6 == 0 {
+        loop {
+            thread::park()
+        }
+    }
     let mut c = Clipboard::new()?;
     let mut seen = version();
     let mut last = 0;
@@ -151,12 +171,12 @@ fn watch(
         let now = version();
         if now != seen {
             seen = now;
-            match capture(&mut c) {
+            match capture(&mut c, flags) {
                 Ok(item) if seen == version() => {
                     seq += 1;
                     let lane = matches!(item, Clip::Files(..)) as usize;
                     if jobs[lane].try_send((seq, item)).is_err() {
-                        eprintln!("发送繁忙，请重新复制")
+                        println!("busy")
                     }
                 }
                 Err(e) => eprintln!("跳过剪贴板 {e}"),
@@ -164,7 +184,16 @@ fn watch(
             }
         }
         if let Ok((id, item)) = rx.recv_timeout(Duration::from_millis(16)) {
-            if id <= last || version() != seen {
+            if id <= last
+                || version() != seen
+                || (flags
+                    & if matches!(item, Clip::Files(..)) {
+                        4
+                    } else {
+                        2
+                    })
+                    == 0
+            {
                 continue;
             }
             last = id;
@@ -183,7 +212,7 @@ fn watch(
                 eprintln!("{e:#}")
             } else {
                 seen = version();
-                eprintln!("已接收，可以粘贴");
+                println!("received");
             }
         }
         let _ = &cache;
@@ -332,4 +361,19 @@ mod folder_tests {
         ensure!(tree::Plan::build(vec![dir.path().to_owned()]).is_err());
         Ok(())
     }
+}
+#[cfg(test)]
+#[test]
+fn full_duplex_after_session_tag() -> Result<()> {
+    let (mut client, mut server) = tests::pair();
+    client.send(&[17; 16])?;
+    server.read(&mut [0; 16])?;
+    let mut inbound = server.reader()?;
+    let mut replies = client.reader()?;
+    send(&mut client, 4, Clip::Text("mac".into()))?;
+    send(&mut server, 5, Clip::Text("win".into()))?;
+    ensure!(inbound.number()? == 4 && replies.number()? == 5);
+    ensure!(matches!(receive(&mut inbound)?,Clip::Text(v) if v=="mac"));
+    ensure!(matches!(receive(&mut replies)?,Clip::Text(v) if v=="win"));
+    Ok(())
 }

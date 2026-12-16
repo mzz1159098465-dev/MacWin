@@ -11,9 +11,15 @@ pub struct Lane {
     socket: TcpStream,
     cipher: Arc<StatelessTransportState>,
     nonce: u64,
+    read_nonce: u64,
     buf: Vec<u8>,
 }
 impl Lane {
+    pub fn timeout(&self, d: Duration) -> Result<()> {
+        self.socket.set_read_timeout(Some(d))?;
+        self.socket.set_write_timeout(Some(d))?;
+        Ok(())
+    }
     pub fn open(
         mut socket: TcpStream,
         key: &[u8; 32],
@@ -51,6 +57,7 @@ impl Lane {
             socket,
             cipher: Arc::new(hs.into_stateless_transport_mode()?),
             nonce: 0,
+            read_nonce: 0,
             buf: vec![0; 65538],
         })
     }
@@ -59,6 +66,7 @@ impl Lane {
             socket: self.socket.try_clone()?,
             cipher: self.cipher.clone(),
             nonce: 0,
+            read_nonce: self.read_nonce,
             buf: vec![0; 65538],
         })
     }
@@ -81,8 +89,8 @@ impl Lane {
             ensure!(n == chunk.len() + 16);
             self.socket.read_exact(&mut self.buf[..n])?;
             self.cipher
-                .read_message(self.nonce, &self.buf[..n], chunk)?;
-            self.nonce += 1;
+                .read_message(self.read_nonce, &self.buf[..n], chunk)?;
+            self.read_nonce += 1;
         }
         Ok(())
     }

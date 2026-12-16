@@ -1,0 +1,366 @@
+use crate::pair::{self, Config};
+use anyhow::{Context, Result, ensure};
+use if_addrs::IfAddr;
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Sender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+const PORT: u16 = 47832;
+pub type Shared = Arc<Mutex<State>>;
+pub struct Device {
+    pub ip: Ipv4Addr,
+    pub name: String,
+    id: [u8; 16],
+    seen: Instant,
+}
+pub struct State {
+    pub cfg: Config,
+    pub path: PathBuf,
+    pub devices: Vec<Device>,
+    pub local: String,
+    pub status: String,
+    pub online: bool,
+    pub active: bool,
+    pub ip: String,
+    pub generation: u64,
+    pub prompt: Option<(String, Sender<bool>)>,
+    pub error: String,
+}
+impl State {
+    pub fn save(&mut self) {
+        if let Err(e) = self.cfg.save(&self.path) {
+            self.error = format!("设置保存失败 {e}")
+        }
+    }
+    pub fn change(&mut self, active: bool) {
+        self.generation += 1;
+        self.online = false;
+        self.active = active;
+        self.prompt.take();
+        self.status = if !active {
+            "已断开"
+        } else if self.cfg.client {
+            "正在连接"
+        } else {
+            "等待主控端"
+        }
+        .into();
+        self.error.clear();
+        self.save();
+    }
+}
+pub fn lan(ip: Ipv4Addr) -> bool {
+    ip.is_private() || ip.is_link_local()
+}
+fn packet(data: &[u8], own: [u8; 16]) -> Option<([u8; 16], String)> {
+    let data = data.strip_prefix(b"MW03")?;
+    let id = data.get(..16)?.try_into().ok()?;
+    let name = std::str::from_utf8(&data[16..]).ok()?;
+    if id == own || name.is_empty() || name.len() > 160 || name.chars().any(char::is_control) {
+        return None;
+    }
+    Some((id, name.to_string()))
+}
+fn discover(s: Shared) -> Result<()> {
+    let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PORT))?;
+    udp.set_broadcast(true)?;
+    udp.set_read_timeout(Some(Duration::from_millis(800)))?;
+    let own = s.lock().unwrap().cfg.id;
+    let mut msg = b"MW03".to_vec();
+    msg.extend(own);
+    let name = hostname::get()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .take(30)
+        .collect::<String>();
+    msg.extend(format!("{} · {}", name, std::env::consts::OS).as_bytes());
+    let mut last = None;
+    let mut buf = [0; 256];
+    loop {
+        if last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(2)) {
+            let mut ips = vec![];
+            for iface in if_addrs::get_if_addrs().unwrap_or_default() {
+                if let IfAddr::V4(a) = iface.addr
+                    && lan(a.ip)
+                {
+                    ips.push(a.ip.to_string());
+                    if let Some(b) = a.broadcast {
+                        let _ = udp.send_to(&msg, (b, PORT));
+                    }
+                }
+            }
+            let mut st = s.lock().unwrap();
+            st.local = ips.join("  ");
+            st.devices
+                .retain(|d| d.seen.elapsed() < Duration::from_secs(9));
+            last = Some(Instant::now());
+        }
+        if let Ok((n, SocketAddr::V4(addr))) = udp.recv_from(&mut buf)
+            && lan(*addr.ip())
+            && let Some((id, name)) = packet(&buf[..n], own)
+        {
+            let mut st = s.lock().unwrap();
+            let ip = *addr.ip();
+            if let Some(d) = st.devices.iter_mut().find(|d| d.ip == ip) {
+                *d = Device {
+                    ip,
+                    name,
+                    id,
+                    seen: Instant::now(),
+                }
+            } else if st.devices.len() < 64 {
+                st.devices.push(Device {
+                    ip,
+                    name,
+                    id,
+                    seen: Instant::now(),
+                })
+            }
+        }
+    }
+}
+pub fn start(s: Shared, ctx: eframe::egui::Context) {
+    let other = s.clone();
+    thread::spawn(move || {
+        if let Err(e) = discover(other.clone()) {
+            other.lock().unwrap().error = format!("发现不可用，请手填 IP  {e}")
+        }
+    });
+    thread::spawn(move || {
+        let mut last = None;
+        loop {
+            let (c, ip, g, active) = {
+                let st = s.lock().unwrap();
+                let found = st
+                    .cfg
+                    .peer
+                    .as_ref()
+                    .filter(|p| p.ip.to_string() == st.ip)
+                    .and_then(|p| st.devices.iter().find(|d| d.id == p.id).map(|d| d.ip));
+                (
+                    st.cfg.clone(),
+                    found.or_else(|| st.ip.trim().parse().ok()),
+                    st.generation,
+                    st.active,
+                )
+            };
+            if !active {
+                last = None;
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            if let Err(e) = connect(&s, c, ip, g, &mut last, &ctx) {
+                let mut st = s.lock().unwrap();
+                if g == st.generation {
+                    st.online = false;
+                    if st.cfg.peer.is_none() {
+                        st.status = format!("配对未完成 · {e}");
+                        st.prompt = None;
+                        st.active = !st.cfg.client;
+                    } else {
+                        st.status = format!("等待重连 · {e}");
+                    }
+                }
+                drop(st);
+                for _ in 0..15 {
+                    if s.lock().unwrap().generation != g {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
+    });
+}
+fn current(s: &Shared, g: u64) -> Result<()> {
+    ensure!(s.lock().unwrap().generation == g, "已停止");
+    Ok(())
+}
+fn connect(
+    s: &Shared,
+    mut c: Config,
+    ip: Option<Ipv4Addr>,
+    g: u64,
+    listener: &mut Option<TcpListener>,
+    ctx: &eframe::egui::Context,
+) -> Result<()> {
+    let (sock, ip) = if c.client {
+        *listener = None;
+        let ip = ip.filter(|ip| lan(*ip)).context("请输入局域网 IPv4")?;
+        (
+            TcpStream::connect_timeout(&(ip, PORT).into(), Duration::from_secs(3))
+                .context("对方离线或未开启接收")?,
+            ip,
+        )
+    } else {
+        if listener.is_none() {
+            let l = TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT))
+                .context("端口占用，请检查是否重复启动")?;
+            l.set_nonblocking(true)?;
+            *listener = Some(l);
+        }
+        let l = listener.as_ref().unwrap();
+        loop {
+            current(s, g)?;
+            match l.accept() {
+                Ok((sock, SocketAddr::V4(addr))) if lan(*addr.ip()) => {
+                    sock.set_nonblocking(false)?;
+                    break (sock, *addr.ip());
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return Err(e.into()),
+                _ => thread::sleep(Duration::from_millis(150)),
+            }
+        }
+    };
+    current(s, g)?;
+    if c.peer.is_none() {
+        let peer = pair::pair(sock, c.client, c.id, |code| {
+            let (tx, rx) = mpsc::channel();
+            {
+                let mut st = s.lock().unwrap();
+                if st.generation != g {
+                    return false;
+                }
+                st.prompt = Some((code, tx));
+                st.status = format!("请核对来自 {ip} 的请求");
+            }
+            crate::ui::show(ctx);
+            rx.recv_timeout(Duration::from_secs(90)).unwrap_or(false)
+        })?;
+        let mut st = s.lock().unwrap();
+        ensure!(st.generation == g);
+        st.cfg.peer = Some(peer);
+        st.ip = ip.to_string();
+        st.prompt = None;
+        st.status = "已配对，正在连接".into();
+        st.save();
+        return Ok(());
+    }
+    let (mut lane, flags) =
+        pair::authenticate(sock, &c).context("认证失败，请核对两端配对和共享项")?;
+    current(s, g)?;
+    let peer = c.peer.as_mut().unwrap();
+    peer.ip = ip;
+    // 每次连接使用新数据密钥，旧会话的子进程不持有长期密钥。
+    if c.client {
+        getrandom::fill(&mut peer.key).map_err(|e| anyhow::anyhow!("{e}"))?;
+        lane.send(&peer.key)?
+    } else {
+        lane.read(&mut peer.key)?
+    }
+    if c.client {
+        ensure!(lane.number()? == 1)
+    }
+    let mut session = Session::launch(&c, flags)?;
+    if !c.client {
+        session.expect("ready")?;
+        lane.put(1)?
+    }
+    session.expect("online")?;
+    {
+        let mut st = s.lock().unwrap();
+        ensure!(g == st.generation);
+        let mut features = vec![];
+        if flags & 1 != 0 {
+            features.push("键鼠")
+        }
+        if flags & 2 != 0 {
+            features.push("剪贴板")
+        }
+        if flags & 4 != 0 {
+            features.push("文件")
+        }
+        st.status = format!("共享中 · {}", features.join(" / "));
+        st.online = true;
+        st.ip = ip.to_string();
+        if let Some(peer) = st.cfg.peer.as_mut()
+            && peer.ip != ip
+        {
+            peer.ip = ip;
+            st.save()
+        }
+    }
+    loop {
+        for _ in 0..10 {
+            current(s, g)?;
+            if let Ok(note) = session.rx.try_recv() {
+                let mut st = s.lock().unwrap();
+                if st.generation == g {
+                    st.status = match note.as_str() {
+                        "received" => "已接收，可以粘贴",
+                        "busy" => "发送繁忙，请重新复制",
+                        "skipped" => "文件批次不兼容或超过限制",
+                        _ => "已连接",
+                    }
+                    .into();
+                }
+            }
+            ensure!(session.child.try_wait()?.is_none(), "请检查系统权限");
+            thread::sleep(Duration::from_millis(100));
+        }
+        lane.put(1)?;
+        ensure!(lane.number()? == 1);
+    }
+}
+struct Session {
+    child: Child,
+    rx: mpsc::Receiver<String>,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Session {
+    fn launch(c: &Config, flags: u8) -> Result<Self> {
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg("--session")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let out = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let mut session = Self { child, rx };
+        writeln!(
+            session.child.stdin.as_mut().unwrap(),
+            "{}",
+            serde_json::to_string(&(c, flags))?
+        )?;
+        Ok(session)
+    }
+    fn expect(&self, text: &str) -> Result<()> {
+        ensure!(
+            self.rx
+                .recv_timeout(Duration::from_secs(10))
+                .context("共享进程未启动")?
+                == text
+        );
+        Ok(())
+    }
+}
+#[test]
+fn discovery_filter() {
+    let mut data = b"MW03".to_vec();
+    data.extend([9; 16]);
+    data.extend("Mac".as_bytes());
+    assert!(packet(&data, [8; 16]).is_some());
+    assert!(packet(&data, [9; 16]).is_none());
+    assert!(packet(&data[..10], [1; 16]).is_none());
+    assert!(lan(Ipv4Addr::new(192, 168, 1, 10)));
+    assert!(!lan(Ipv4Addr::new(8, 8, 8, 8)));
+}

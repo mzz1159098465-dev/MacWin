@@ -5,18 +5,25 @@ permissions:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
-            bin: macwin.exe
+            artifact: target/package/
           - os: macos-latest
-            bin: macwin
+            artifact: target/MacWin-macOS.zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --locked --release
       - run: cargo build --locked --release
+      - if: runner.os == 'macOS'
+        run: bash scripts/package-mac.sh && ditto -c -k target/package target/MacWin-macOS.zip
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: mkdir -p target/package && cp target/release/macwin.exe README.md target/package/
       - uses: actions/upload-artifact@v4
         with:
           name: macwin-${{ matrix.os }}
-          path: target/release/${{ matrix.bin }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error
