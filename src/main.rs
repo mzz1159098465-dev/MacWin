@@ -40,19 +40,13 @@ fn main() -> Result<()> {
                 eprintln!("macOS 未能隐藏后台会话的 Dock 图标");
             }
         }
-        use std::io::Read;
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
         let (c, flags): (pair::Config, u8) = serde_json::from_str(&line)?;
         let peer = c.peer.context("未配对")?;
         // 配置走匿名管道，父进程退出时立即结束共享。
         thread::spawn(|| {
-            let mut byte = [0];
-            while let Ok(1) = std::io::stdin().read(&mut byte) {
-                if byte[0] == b'F' {
-                    input::request_capture();
-                }
-            }
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
             std::process::exit(0)
         });
         return session(c.client, peer.ip, Some(c.right), peer.key, flags, true);
@@ -146,9 +140,9 @@ fn session(
             }
         });
         if client {
-            input::control(input, side, managed)
+            input::control(input, side, managed, flags & pair::CONTROL_END != 0)
         } else {
-            input::accept(input)
+            input::accept(input, flags & pair::CONTROL_END != 0)
         }
     } else {
         clip::run(fast, bulk, flags)

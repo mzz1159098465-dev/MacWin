@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod cursor;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -17,12 +19,6 @@ use winit::{
     keyboard::{KeyCode as K, PhysicalKey},
     window::{CursorGrabMode, Window},
 };
-
-use std::sync::atomic::{AtomicBool, Ordering};
-static REQUESTED: AtomicBool = AtomicBool::new(false);
-pub fn request_capture() {
-    REQUESTED.store(true, Ordering::Release)
-}
 
 // 主控端只需要读取本地指针，避免在每次重连时初始化模拟输入设备。
 #[cfg(target_os = "macos")]
@@ -63,6 +59,7 @@ impl Pointer {
 
 #[derive(Default)]
 struct PressedInputs {
+    notify_end: bool,
     buttons: Vec<Button>,
     keys: Vec<Key>,
     raw_keys: Vec<u16>,
@@ -124,21 +121,38 @@ impl PressedInputs {
 
     fn send(&mut self, lane: &mut Lane, token: Option<Token>) -> Result<()> {
         // A legacy receiver interprets null as a release of every mouse button.
-        self.dispatch(token, |token| lane.write_blob(&serde_json::to_vec(token)?))
+        let end = self.notify_end && token.is_none();
+        self.dispatch(token, |token| lane.write_blob(&serde_json::to_vec(token)?))?;
+        if end {
+            lane.write_blob(b"null")?;
+        }
+        Ok(())
     }
 }
 
-pub fn accept(mut lane: Lane) -> Result<()> {
+pub fn accept(mut lane: Lane, _explicit_end: bool) -> Result<()> {
     eprintln!("已允许配对电脑控制本机，Ctrl+C 停止");
     let mut sink = Enigo::new(&Default::default())?;
     let (w, h) = sink.main_display()?;
     lane.put(w as u64)?;
     lane.put(h as u64)?;
     let mut pressed = PressedInputs::default();
+    #[cfg(windows)]
+    let cursor = cursor::Fallback::start(_explicit_end);
     let result = (|| -> Result<()> {
         loop {
             let token = serde_json::from_slice(&lane.blob(512)?)?;
+            #[cfg(windows)]
+            let change = match &token {
+                Some(Token::MoveMouse(..)) => Some(true),
+                None => Some(false),
+                _ => None,
+            };
             pressed.dispatch(token, |token| Ok(sink.execute(token)?))?;
+            #[cfg(windows)]
+            if let Some(active) = change {
+                cursor.set_active(active);
+            }
         }
     })();
     let released = pressed.dispatch(None, |token| Ok(sink.execute(token)?));
@@ -245,12 +259,12 @@ fn grab(win: &Window, managed: bool) -> bool {
 }
 
 #[allow(deprecated)]
-pub fn control(mut lane: Lane, side: Option<bool>, managed: bool) -> Result<()> {
+pub fn control(mut lane: Lane, side: Option<bool>, managed: bool, notify_end: bool) -> Result<()> {
     let remote = (lane.number()? as i32, lane.number()? as i32);
     anyhow::ensure!(remote.0 >= 32 && remote.1 >= 32);
     #[cfg(target_os = "macos")]
     if managed && let Some(right) = side {
-        return macos::control(lane, right, remote);
+        return macos::control(lane, right, remote, notify_end);
     }
     let mut auto = if let Some(right) = side {
         #[cfg(target_os = "macos")]
@@ -278,7 +292,10 @@ pub fn control(mut lane: Lane, side: Option<bool>, managed: bool) -> Result<()> 
     let mut active_since = None;
     let mut pending = 0f32;
     let mut requested = None;
-    let mut pressed = PressedInputs::default();
+    let mut pressed = PressedInputs {
+        notify_end,
+        ..Default::default()
+    };
     events.run(move |event, target| {
         let active = active_since.is_some();
         let dir = |state| {
@@ -296,9 +313,7 @@ pub fn control(mut lane: Lane, side: Option<bool>, managed: bool) -> Result<()> 
                     now + Duration::from_millis(8),
                 ));
                 let Ok(point) = mouse.location() else { return };
-                if requested.is_none()
-                    && (REQUESTED.swap(false, Ordering::AcqRel) || edge.ready(point, now))
-                {
+                if requested.is_none() && edge.ready(point, now) {
                     if managed {
                         win.set_visible(true);
                     }
@@ -459,6 +474,31 @@ pub fn control(mut lane: Lane, side: Option<bool>, managed: bool) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_negotiated_receivers_get_end_marker() -> Result<()> {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let t =
+            std::thread::spawn(move || Lane::open(listener.accept()?.0, &[7; 32], false, b"input"));
+        let mut tx = Lane::open(TcpStream::connect(addr)?, &[7; 32], true, b"input")?;
+        let mut rx = t.join().unwrap()?;
+        rx.timeout(Duration::from_secs(3))?;
+        for notify_end in [false, true] {
+            let mut pressed = PressedInputs {
+                notify_end,
+                ..Default::default()
+            };
+            pressed.send(&mut tx, None)?;
+            tx.write_blob(b"next")?;
+            if notify_end {
+                assert_eq!(rx.blob(512)?, b"null");
+            }
+            assert_eq!(rx.blob(512)?, b"next");
+        }
+        Ok(())
+    }
 
     #[test]
     fn control_return_releases_only_inputs_that_were_pressed() -> Result<()> {

@@ -60,7 +60,9 @@ impl Config {
         Ok(())
     }
     pub fn flags(&self) -> u8 {
-        self.input as u8 | ((self.clip as u8) << 1) | ((self.files as u8) << 2)
+        (if self.input { 1 | CONTROL_END } else { 0 })
+            | ((self.clip as u8) << 1)
+            | ((self.files as u8) << 2)
     }
 }
 
@@ -127,6 +129,9 @@ pub fn pair(
 }
 
 // 只有已配对端能建立控制连接，双方开关取交集。
+// 仅双方都支持时才发送跨屏结束标记，旧版只协商低三位。
+pub const CONTROL_END: u8 = 8;
+
 pub fn authenticate(sock: TcpStream, c: &Config) -> Result<(Lane, u8)> {
     let mut l = Lane::open(
         sock,
@@ -169,7 +174,7 @@ mod tests {
             let t = thread::spawn(move || authenticate(x, &a));
             let (mut l, f) = authenticate(y, &b).context("auth")?;
             let (mut r, g) = t.join().unwrap()?;
-            ensure!(f == 3 && f == g);
+            ensure!(f == (3 | CONTROL_END) && f == g);
             l.put(123)?;
             ensure!(r.number()? == 123);
         }

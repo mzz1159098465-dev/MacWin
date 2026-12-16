@@ -1,4 +1,4 @@
-use super::{Lane, Ordering, Pointer, PressedInputs, REQUESTED, map};
+use super::{Lane, Pointer, PressedInputs, map};
 use crate::edge::Edge;
 use anyhow::{Result, anyhow};
 use core_foundation::{
@@ -192,7 +192,7 @@ impl State {
         let Ok(point) = self.mouse.location() else {
             return;
         };
-        if REQUESTED.swap(false, Ordering::AcqRel) || self.edge.ready(point, Instant::now()) {
+        if self.edge.ready(point, Instant::now()) {
             let (x, y) = self.edge.enter(point.1);
             match Capture::start() {
                 Ok(capture) => {
@@ -319,13 +319,21 @@ unsafe extern "C" fn filter(
     null_mut()
 }
 
-pub(super) fn control(mut lane: Lane, right: bool, remote: (i32, i32)) -> Result<()> {
+pub(super) fn control(
+    mut lane: Lane,
+    right: bool,
+    remote: (i32, i32),
+    notify_end: bool,
+) -> Result<()> {
     let mouse = Pointer::new()?;
     let local = mouse.main_display()?;
     anyhow::ensure!(local.0 >= 32 && local.1 >= 32);
     let (outgoing, tokens) = mpsc::sync_channel(256);
     let writer = thread::spawn(move || -> Result<()> {
-        let mut pressed = PressedInputs::default();
+        let mut pressed = PressedInputs {
+            notify_end,
+            ..Default::default()
+        };
         for token in tokens {
             pressed.send(&mut lane, token)?;
         }

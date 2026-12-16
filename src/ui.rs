@@ -76,6 +76,11 @@ pub fn show(ctx: &egui::Context) {
     ctx.send_viewport_cmd(View::Focus);
     ctx.request_repaint();
 }
+#[cfg(windows)]
+thread_local! {
+    static WINDOWS_TRAY: std::cell::OnceCell<TrayIcon> = const { std::cell::OnceCell::new() };
+}
+
 fn tray(ctx: egui::Context) -> Result<TrayIcon> {
     let menu = Menu::new();
     menu.append(&MenuItem::with_id("show", "打开 MacWin", true, None))?;
@@ -88,9 +93,23 @@ fn tray(ctx: egui::Context) -> Result<TrayIcon> {
             ctx.data_mut(|data| data.insert_temp(egui::Id::new(CHECK_UPDATE), true));
             show(&ctx);
         } else if evt.id.as_ref() == "exit" {
-            ctx.data_mut(|data| data.insert_temp(egui::Id::new(QUIT_FROM_TRAY), true));
-            ctx.send_viewport_cmd(View::Close);
-            ctx.request_repaint();
+            // Windows 隐藏窗口可能不再重绘。直接从菜单线程退出，
+            // 父进程关闭 stdin 管道后，--session 也会停止。
+            #[cfg(windows)]
+            {
+                WINDOWS_TRAY.with(|slot| {
+                    if let Some(icon) = slot.get() {
+                        let _ = icon.set_visible(false);
+                    }
+                });
+                std::process::exit(0);
+            }
+            #[cfg(not(windows))]
+            {
+                ctx.data_mut(|data| data.insert_temp(egui::Id::new(QUIT_FROM_TRAY), true));
+                ctx.send_viewport_cmd(View::Close);
+                ctx.request_repaint();
+            }
         }
     }));
     let artwork = icon();
@@ -160,8 +179,6 @@ pub fn open() -> Result<()> {
         local: String::new(),
         status: status.into(),
         online: false,
-        can_control: false,
-        take_control: false,
         #[cfg(target_os = "macos")]
         input_permission_blocked: false,
         active,
@@ -217,6 +234,12 @@ pub fn open() -> Result<()> {
                 .build()?;
             let boot = launcher.is_enabled().unwrap_or(false);
             let tray = tray(ctx.clone()).ok();
+            #[cfg(windows)]
+            if let Some(icon) = &tray {
+                WINDOWS_TRAY.with(|slot| {
+                    let _ = slot.set(icon.clone());
+                });
+            }
             network::start(state.clone(), ctx.clone());
             Ok(Box::new(App {
                 state,
@@ -705,13 +728,6 @@ impl App {
                         ui.selectable_value(&mut s.cfg.right, true, "右");
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if s.online
-                            && s.can_control
-                            && ui.add(action("控制对方")).clicked()
-                            && self.request_input_permissions(ctx, s)
-                        {
-                            s.take_control = true;
-                        }
                         if paired && ui.small_button("解除配对").clicked() {
                             self.forget = true;
                         }

@@ -28,8 +28,6 @@ pub struct State {
     pub local: String,
     pub status: String,
     pub online: bool,
-    pub can_control: bool,
-    pub take_control: bool,
     #[cfg(target_os = "macos")]
     pub input_permission_blocked: bool,
     pub active: bool,
@@ -47,7 +45,6 @@ impl State {
     pub fn change(&mut self, active: bool) {
         self.generation += 1;
         self.online = false;
-        self.take_control = false;
         #[cfg(target_os = "macos")]
         {
             self.input_permission_blocked = false;
@@ -298,8 +295,6 @@ fn connect(
         }
         st.status = format!("共享中 · {}", features.join(" / "));
         st.online = true;
-        st.can_control = c.client && flags & 1 != 0;
-        st.take_control = false;
         st.ip = ip.to_string();
         if let Some(peer) = st.cfg.peer.as_mut()
             && peer.ip != ip
@@ -311,14 +306,6 @@ fn connect(
     loop {
         for _ in 0..10 {
             current(s, g)?;
-            if c.client && flags & 1 != 0 && std::mem::take(&mut s.lock().unwrap().take_control) {
-                session
-                    .child
-                    .stdin
-                    .as_mut()
-                    .context("控制进程已退出")?
-                    .write_all(b"F")?;
-            }
             if let Ok(note) = session.rx.try_recv() {
                 let mut st = s.lock().unwrap();
                 if st.generation == g {
@@ -336,8 +323,8 @@ fn connect(
                     }
                     st.status = match note.as_str() {
                         "received" => "已接收，可以粘贴",
-                        "focus_failed" => "控制窗口未获得焦点，请再点一次控制对方",
-                        "capture_failed" => "无法锁定本机指针，请检查系统权限后再点控制对方",
+                        "focus_failed" => "控制窗口未获得焦点，请移回屏幕内再尝试跨屏",
+                        "capture_failed" => "无法锁定本机指针，请检查系统权限后重新跨屏",
                         "busy" => "发送繁忙，请重新复制",
                         "skipped" => "文件批次不兼容或超过限制",
                         _ => "已连接",
