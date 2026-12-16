@@ -28,6 +28,8 @@ pub struct State {
     pub local: String,
     pub status: String,
     pub online: bool,
+    pub can_control: bool,
+    pub take_control: bool,
     pub active: bool,
     pub ip: String,
     pub generation: u64,
@@ -43,6 +45,7 @@ impl State {
     pub fn change(&mut self, active: bool) {
         self.generation += 1;
         self.online = false;
+        self.take_control = false;
         self.active = active;
         self.prompt.take();
         self.status = if !active {
@@ -245,6 +248,19 @@ fn connect(
         st.save();
         return Ok(());
     }
+    #[cfg(target_os = "macos")]
+    if !c.client && c.input {
+        #[link(name = "ApplicationServices", kind = "framework")]
+        unsafe extern "C" {
+            fn AXIsProcessTrusted() -> bool;
+        }
+        // 不主动反复触发系统弹窗，缺权限时保留剪贴板和文件共享。
+        if !unsafe { AXIsProcessTrusted() } {
+            c.input = false;
+            s.lock().unwrap().error =
+                "键鼠接收需要在系统设置中授权辅助功能，授权后请重新连接".into();
+        }
+    }
     let (mut lane, flags) =
         pair::authenticate(sock, &c).context("认证失败，请核对两端配对和共享项")?;
     current(s, g)?;
@@ -281,6 +297,8 @@ fn connect(
         }
         st.status = format!("共享中 · {}", features.join(" / "));
         st.online = true;
+        st.can_control = c.client && flags & 1 != 0;
+        st.take_control = false;
         st.ip = ip.to_string();
         if let Some(peer) = st.cfg.peer.as_mut()
             && peer.ip != ip
@@ -292,11 +310,22 @@ fn connect(
     loop {
         for _ in 0..10 {
             current(s, g)?;
+            if c.client && flags & 1 != 0 && std::mem::take(&mut s.lock().unwrap().take_control) {
+                session
+                    .child
+                    .stdin
+                    .as_mut()
+                    .context("控制进程已退出")?
+                    .write_all(b"F")?;
+            }
             if let Ok(note) = session.rx.try_recv() {
                 let mut st = s.lock().unwrap();
                 if st.generation == g {
                     st.status = match note.as_str() {
                         "received" => "已接收，可以粘贴",
+                        "focus_failed" => "控制窗口未获得焦点，请再点一次控制对方",
+                        "input_permission" => "请在系统设置中允许 MacWin 的辅助功能和输入监控",
+                        "capture_failed" => "无法锁定本机指针，请检查系统权限后再点控制对方",
                         "busy" => "发送繁忙，请重新复制",
                         "skipped" => "文件批次不兼容或超过限制",
                         _ => "已连接",

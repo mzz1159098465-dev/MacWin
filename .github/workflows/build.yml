@@ -1,7 +1,13 @@
 name: MacWin
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
 permissions:
   contents: read
+
 jobs:
   build:
     strategy:
@@ -9,21 +15,30 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            artifact: target/package/
+            target: x86_64-pc-windows-msvc
           - os: macos-latest
-            artifact: target/MacWin-macOS.zip
+            target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --locked --release
-      - run: cargo build --locked --release
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo test --locked --release --target ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
       - if: runner.os == 'macOS'
-        run: bash scripts/package-mac.sh && ditto -c -k target/package target/MacWin-macOS.zip
-      - if: runner.os == 'Windows'
         shell: bash
-        run: mkdir -p target/package && cp target/release/macwin.exe README.md target/package/
+        run: |
+          mkdir -p release
+          MACWIN_BIN=target/aarch64-apple-darwin/release/macwin bash scripts/package-mac.sh release
+          ditto -c -k --keepParent release/MacWin.app release/MacWin-macOS-arm64.zip
+          rm -r release/MacWin.app
+          rm release/README.md
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release
+          Copy-Item target/x86_64-pc-windows-msvc/release/macwin.exe release/MacWin-windows-x64.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: macwin-${{ matrix.os }}
-          path: ${{ matrix.artifact }}
+          name: macwin-${{ matrix.target }}
+          path: release/
           if-no-files-found: error

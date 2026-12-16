@@ -1,11 +1,15 @@
 use crate::{
     network::{self, Shared, State},
     pair::Config,
+    update::{self, Prepared},
 };
 use anyhow::{Context, Result};
 use eframe::egui::{self, Color32, RichText, ViewportCommand as View};
+use semver::Version;
 use std::{
-    sync::{Arc, Mutex},
+    process::ChildStdin,
+    sync::{Arc, Mutex, mpsc},
+    thread,
     time::Duration,
 };
 use tray_icon::{
@@ -13,8 +17,13 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
 };
 
-const TEAL: Color32 = Color32::from_rgb(8, 111, 105);
-const INK: Color32 = Color32::from_rgb(24, 43, 59);
+const BLUE: Color32 = Color32::from_rgb(0, 102, 204);
+const GREEN: Color32 = Color32::from_rgb(25, 116, 61);
+const MUTED: Color32 = Color32::from_rgb(105, 105, 110);
+const RULE: Color32 = Color32::from_rgb(225, 225, 230);
+const QUIT_FROM_TRAY: &str = "macwin.quit_from_tray";
+const CHECK_UPDATE: &str = "macwin.check_update";
+const INK: Color32 = Color32::from_rgb(29, 29, 31);
 fn fonts(ctx: &egui::Context) {
     use font_kit::{handle::Handle, source::SystemSource};
     let db = SystemSource::new();
@@ -49,25 +58,13 @@ fn fonts(ctx: &egui::Context) {
         break;
     }
 }
-fn icon() -> Vec<u8> {
-    let mut data = vec![];
-    for y in 0..32 {
-        for x in 0..32 {
-            let pixel = if (7..25).contains(&y) && ((3..14).contains(&x) || (18..29).contains(&x)) {
-                if x == 3 || x == 13 || x == 18 || x == 28 || y == 7 || y == 24 {
-                    [255, 255, 255, 255]
-                } else {
-                    [8, 111, 105, 255]
-                }
-            } else if (x - 16i32).pow(2) + (y - 16i32).pow(2) < 240 {
-                [8, 111, 105, 255]
-            } else {
-                [0; 4]
-            };
-            data.extend(pixel);
-        }
-    }
-    data
+fn icon() -> image::RgbaImage {
+    image::load_from_memory_with_format(
+        include_bytes!("../assets/macwin.png"),
+        image::ImageFormat::Png,
+    )
+    .expect("bundled MacWin icon must be a PNG")
+    .into_rgba8()
 }
 pub fn show(ctx: &egui::Context) {
     ctx.send_viewport_cmd(View::Visible(true));
@@ -78,19 +75,55 @@ pub fn show(ctx: &egui::Context) {
 fn tray(ctx: egui::Context) -> Result<TrayIcon> {
     let menu = Menu::new();
     menu.append(&MenuItem::with_id("show", "打开 MacWin", true, None))?;
+    menu.append(&MenuItem::with_id("update", "检查更新…", true, None))?;
     menu.append(&MenuItem::with_id("exit", "退出并停止共享", true, None))?;
     MenuEvent::set_event_handler(Some(move |evt: MenuEvent| {
         if evt.id.as_ref() == "show" {
             show(&ctx)
+        } else if evt.id.as_ref() == "update" {
+            ctx.data_mut(|data| data.insert_temp(egui::Id::new(CHECK_UPDATE), true));
+            show(&ctx);
         } else if evt.id.as_ref() == "exit" {
+            ctx.data_mut(|data| data.insert_temp(egui::Id::new(QUIT_FROM_TRAY), true));
             ctx.send_viewport_cmd(View::Close);
             ctx.request_repaint();
         }
     }));
+    let artwork = icon();
+    let mut icon = if cfg!(target_os = "macos") {
+        let height = artwork.height() * 5 / 8;
+        let cropped = image::imageops::crop_imm(
+            &artwork,
+            0,
+            (artwork.height() - height) / 2,
+            artwork.width(),
+            height,
+        );
+        image::imageops::resize(
+            &cropped.to_image(),
+            48,
+            30,
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        image::imageops::resize(&artwork, 32, 32, image::imageops::FilterType::Lanczos3)
+    };
+    if cfg!(target_os = "macos") {
+        // A monochrome alpha template lets the menu bar apply the current appearance.
+        for pixel in icon.pixels_mut() {
+            *pixel = image::Rgba([0, 0, 0, pixel[3]]);
+        }
+    }
+    let (icon_width, icon_height) = icon.dimensions();
     Ok(TrayIconBuilder::new()
+        .with_icon_as_template(cfg!(target_os = "macos"))
         .with_tooltip("MacWin")
         .with_menu(Box::new(menu))
-        .with_icon(tray_icon::Icon::from_rgba(icon(), 32, 32)?)
+        .with_icon(tray_icon::Icon::from_rgba(
+            icon.into_raw(),
+            icon_width,
+            icon_height,
+        )?)
         .build()?)
 }
 pub fn open() -> Result<()> {
@@ -123,21 +156,26 @@ pub fn open() -> Result<()> {
         local: String::new(),
         status: status.into(),
         online: false,
+        can_control: false,
+        take_control: false,
         active,
         ip,
         generation: 0,
         prompt: None,
         error: String::new(),
     }));
+    let window_icon =
+        image::imageops::resize(&icon(), 64, 64, image::imageops::FilterType::Lanczos3);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("MacWin")
-            .with_inner_size([470., 454.])
-            .with_min_inner_size([450., 420.])
+            .with_title_shown(!cfg!(target_os = "macos"))
+            .with_inner_size([520., 485.])
+            .with_min_inner_size([470., 390.])
             .with_icon(egui::IconData {
-                rgba: icon(),
-                width: 32,
-                height: 32,
+                rgba: window_icon.into_raw(),
+                width: 64,
+                height: 64,
             }),
         ..Default::default()
     };
@@ -148,10 +186,10 @@ pub fn open() -> Result<()> {
             let ctx = &cc.egui_ctx;
             fonts(ctx);
             let mut v = egui::Visuals::light();
-            v.panel_fill = Color32::from_rgb(244, 247, 248);
+            v.panel_fill = Color32::from_rgb(245, 245, 247);
             v.override_text_color = Some(INK);
-            v.selection.bg_fill = Color32::from_rgb(176, 229, 219);
-            v.selection.stroke.color = TEAL;
+            v.selection.bg_fill = Color32::from_rgb(222, 236, 255);
+            v.selection.stroke.color = BLUE;
             ctx.set_visuals(v);
             ctx.style_mut(|s| {
                 s.spacing.item_spacing = egui::vec2(10., 9.);
@@ -180,6 +218,9 @@ pub fn open() -> Result<()> {
                 boot,
                 tray,
                 forget: false,
+                update_open: false,
+                updater: UpdateView::Idle,
+                update_exit: None,
             }))
         }),
     )
@@ -191,13 +232,105 @@ struct App {
     boot: bool,
     tray: Option<TrayIcon>,
     forget: bool,
+    update_open: bool,
+    updater: UpdateView,
+    update_exit: Option<ChildStdin>,
 }
+
+enum UpdateView {
+    Idle,
+    Checking(mpsc::Receiver<Result<Option<Version>>>),
+    Latest,
+    Available(Version),
+    Downloading(mpsc::Receiver<Result<Prepared>>),
+    Ready(Prepared),
+    Failed(String),
+}
+
+fn in_background<T: Send + 'static>(
+    ctx: &egui::Context,
+    task: impl FnOnce() -> Result<T> + Send + 'static,
+) -> mpsc::Receiver<Result<T>> {
+    let (sender, receiver) = mpsc::channel();
+    let ctx = ctx.clone();
+    thread::spawn(move || {
+        let _ = sender.send(task());
+        ctx.request_repaint();
+    });
+    receiver
+}
+
+fn open_update(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|data| {
+        let id = egui::Id::new(CHECK_UPDATE);
+        let clicked = data.get_temp::<bool>(id).unwrap_or(false);
+        if clicked {
+            data.remove::<bool>(id);
+        }
+        clicked
+    })
+}
+
+fn device(ui: &mut egui::Ui, name: &str, ip: &str, local: bool) {
+    let tint = if local { BLUE } else { MUTED };
+    egui::Frame::new()
+        .fill(Color32::from_rgb(248, 248, 250))
+        .corner_radius(10)
+        .inner_margin(10)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                let (space, _) = ui.allocate_exact_size(egui::vec2(40., 27.), egui::Sense::hover());
+                let screen = egui::Rect::from_center_size(
+                    space.center() - egui::vec2(0., 2.),
+                    egui::vec2(31., 20.),
+                );
+                let stroke = egui::Stroke::new(1.5_f32, tint);
+                ui.painter()
+                    .rect_stroke(screen, 3, stroke, egui::StrokeKind::Inside);
+                let base = screen.center_bottom() + egui::vec2(0., 3.);
+                ui.painter().line_segment(
+                    [base - egui::vec2(18., 0.), base + egui::vec2(18., 0.)],
+                    stroke,
+                );
+                ui.strong(name);
+                ui.label(RichText::new(ip).small().color(MUTED));
+            });
+        });
+}
+
+fn topology(ui: &mut egui::Ui, s: &State) {
+    let local_os = if cfg!(target_os = "macos") {
+        "本机 · Mac"
+    } else {
+        "本机 · Windows"
+    };
+    let peer_name = s
+        .cfg
+        .peer
+        .as_ref()
+        .and_then(|peer| s.devices.iter().find(|device| device.ip == peer.ip))
+        .map_or("对方设备", |device| device.name.as_str());
+    let local = (local_os, s.local.as_str(), true);
+    let peer = (peer_name, s.ip.as_str(), false);
+    let items = if s.cfg.client && !s.cfg.right {
+        [peer, local]
+    } else {
+        [local, peer]
+    };
+    ui.columns(2, |columns| {
+        for (column, (name, ip, local)) in columns.iter_mut().zip(items) {
+            device(column, name, if ip.is_empty() { "—" } else { ip }, local);
+        }
+    });
+}
+
 fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(Color32::WHITE)
         .corner_radius(12)
         .inner_margin(16)
-        .stroke(egui::Stroke::new(1.0f32, Color32::from_rgb(223, 231, 234)))
+        .stroke(egui::Stroke::new(1_f32, RULE))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             content(ui);
@@ -205,11 +338,31 @@ fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
 }
 fn action(text: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(text).color(Color32::WHITE).strong())
-        .fill(TEAL)
+        .fill(BLUE)
         .min_size(egui::vec2(110., 34.))
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if self.tray.is_some()
+            && ctx.input(|input| input.viewport().close_requested())
+            && !ctx.data(|data| {
+                data.get_temp::<bool>(egui::Id::new(QUIT_FROM_TRAY))
+                    .unwrap_or(false)
+            })
+        {
+            ctx.send_viewport_cmd(View::CancelClose);
+            ctx.send_viewport_cmd(View::Visible(false));
+            return;
+        }
+        if open_update(ctx) {
+            if !matches!(
+                self.updater,
+                UpdateView::Checking(_) | UpdateView::Downloading(_) | UpdateView::Ready(_)
+            ) {
+                self.updater = UpdateView::Checking(in_background(ctx, update::check));
+            }
+            self.update_open = true;
+        }
         ctx.request_repaint_after(Duration::from_millis(650));
         let shared = self.state.clone();
         let mut s = shared.lock().unwrap();
@@ -219,41 +372,128 @@ impl eframe::App for App {
                 self.content(ctx, ui, &mut s);
             });
         });
+        drop(s);
+        self.update_dialog(ctx);
     }
 }
 impl App {
+    fn update_dialog(&mut self, ctx: &egui::Context) {
+        match &self.updater {
+            UpdateView::Checking(receiver) => match receiver.try_recv() {
+                Ok(Ok(Some(version))) => self.updater = UpdateView::Available(version),
+                Ok(Ok(None)) => self.updater = UpdateView::Latest,
+                Ok(Err(e)) => self.updater = UpdateView::Failed(format!("{e:#}")),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.updater = UpdateView::Failed("检查更新中断".into())
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            },
+            UpdateView::Downloading(receiver) => match receiver.try_recv() {
+                Ok(Ok(prepared)) => self.updater = UpdateView::Ready(prepared),
+                Ok(Err(e)) => self.updater = UpdateView::Failed(format!("{e:#}")),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.updater = UpdateView::Failed("下载中断".into())
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            },
+            _ => {}
+        }
+        let mut install = false;
+        egui::Window::new("MacWin 更新")
+            .open(&mut self.update_open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
+            .show(ctx, |ui| {
+                ui.label(format!("当前版本 {}", update::CURRENT_VERSION));
+                match &self.updater {
+                    UpdateView::Idle => {}
+                    UpdateView::Checking(_) => {
+                        ui.spinner();
+                        ui.label("正在检查…");
+                    }
+                    UpdateView::Latest => {
+                        ui.label("已是最新版本");
+                    }
+                    UpdateView::Available(version) => {
+                        ui.label(format!("新版本 {version}"));
+                        if ui.add(action("下载更新")).clicked() {
+                            let version = version.clone();
+                            self.updater = UpdateView::Downloading(in_background(ctx, move || {
+                                update::prepare(&version)
+                            }));
+                        }
+                    }
+                    UpdateView::Downloading(_) => {
+                        ui.spinner();
+                        ui.label("正在下载并校验更新包…");
+                    }
+                    UpdateView::Ready(_) => {
+                        ui.label("更新包已验证。安装时会短暂断开共享。");
+                        install = ui.add(action("安装并重启")).clicked();
+                    }
+                    UpdateView::Failed(error) => {
+                        ui.label(error);
+                        if ui.button("重试").clicked() {
+                            self.updater = UpdateView::Checking(in_background(ctx, update::check));
+                        }
+                    }
+                }
+            });
+        if install
+            && let UpdateView::Ready(prepared) =
+                std::mem::replace(&mut self.updater, UpdateView::Idle)
+        {
+            match prepared.start() {
+                Ok(pipe) => {
+                    self.update_exit = Some(pipe);
+                    ctx.data_mut(|data| data.insert_temp(egui::Id::new(QUIT_FROM_TRAY), true));
+                    ctx.send_viewport_cmd(View::Close);
+                    ctx.request_repaint();
+                }
+                Err(e) => self.updater = UpdateView::Failed(format!("{e:#}")),
+            }
+        }
+    }
+
     fn content(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, s: &mut State) {
         ui.spacing_mut().item_spacing = egui::vec2(10., 9.);
         ui.spacing_mut().button_padding = egui::vec2(12., 6.);
         ui.horizontal(|ui| {
             ui.label(RichText::new("MacWin").strong().size(25.).color(INK));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.tray.is_some() && ui.small_button("收起到托盘").clicked() {
-                    ctx.send_viewport_cmd(View::Visible(false))
-                }
-                ui.colored_label(
-                    if s.online { TEAL } else { Color32::GRAY },
-                    if s.online {
-                        "● 已连接"
-                    } else {
-                        "○ 未连接"
-                    },
-                );
+                let fill = if s.online {
+                    Color32::from_rgb(232, 245, 236)
+                } else {
+                    Color32::from_rgb(234, 234, 238)
+                };
+                egui::Frame::new()
+                    .fill(fill)
+                    .corner_radius(16)
+                    .inner_margin(egui::Margin::symmetric(9, 4))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(if s.online {
+                                "●  已连接"
+                            } else {
+                                "○  未连接"
+                            })
+                            .small()
+                            .color(if s.online {
+                                GREEN
+                            } else {
+                                MUTED
+                            }),
+                        );
+                    });
             });
         });
-        ui.weak(format!(
-            "本机 IPv4    {}",
-            if s.local.is_empty() {
-                "查找中…"
-            } else {
-                &s.local
-            }
-        ));
+        ui.add_space(4.);
         if let Some((code, reply)) = s.prompt.clone() {
             card(ui, |ui| {
                 ui.strong("首次配对");
                 ui.label(&s.status);
-                ui.label(RichText::new(code).size(26.).monospace().color(TEAL));
+                ui.label(RichText::new(code).size(26.).monospace().color(BLUE));
                 ui.label("请核对两台电脑显示的验证码。确认后将允许所选的键鼠控制和数据共享。");
                 ui.horizontal(|ui| {
                     for (yes, title) in [(true, "一致，允许配对"), (false, "拒绝")] {
@@ -271,14 +511,11 @@ impl App {
         let before = (s.cfg.client, s.cfg.flags(), s.cfg.right);
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("本机角色");
+                ui.strong("设备与屏幕布局");
                 ui.add_enabled_ui(!paired, |ui| {
                     ui.selectable_value(&mut s.cfg.client, false, "被控端");
                     ui.selectable_value(&mut s.cfg.client, true, "主控端");
                 });
-                if paired && ui.small_button("解除配对").clicked() {
-                    self.forget = true;
-                }
             });
             if self.forget {
                 ui.label("确定移除这台设备？再次连接需在两端重新配对。");
@@ -296,9 +533,11 @@ impl App {
                 return;
             }
             if paired {
-                ui.horizontal(|ui| {
-                    ui.label("对方 IP");
-                    if !s.active && s.cfg.client {
+                ui.add_space(3.);
+                topology(ui, s);
+                if !s.active && s.cfg.client {
+                    ui.horizontal(|ui| {
+                        ui.label("对方 IPv4");
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut s.ip)
@@ -309,12 +548,19 @@ impl App {
                         {
                             s.error.clear();
                         }
-                    } else {
-                        ui.label(&s.ip);
-                    }
-                });
+                    });
+                }
             } else {
-                ui.weak("在连接键鼠的电脑选择对方，另一台保持被控端。");
+                device(
+                    ui,
+                    "本机",
+                    if s.local.is_empty() {
+                        "正在获取地址"
+                    } else {
+                        &s.local
+                    },
+                    true,
+                );
                 if s.devices.is_empty() {
                     ui.weak("正在查找附近设备…");
                 }
@@ -354,11 +600,21 @@ impl App {
                     }
                 });
             }
-            if s.cfg.client && s.cfg.input {
+            if paired || (s.cfg.client && s.cfg.input) {
                 ui.horizontal(|ui| {
-                    ui.label("对方位置");
-                    ui.selectable_value(&mut s.cfg.right, false, "左侧");
-                    ui.selectable_value(&mut s.cfg.right, true, "右侧");
+                    if s.cfg.client && s.cfg.input {
+                        ui.label(RichText::new("对方位置").small().color(MUTED));
+                        ui.selectable_value(&mut s.cfg.right, false, "左");
+                        ui.selectable_value(&mut s.cfg.right, true, "右");
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if s.online && s.can_control && ui.add(action("控制对方")).clicked() {
+                            s.take_control = true;
+                        }
+                        if paired && ui.small_button("解除配对").clicked() {
+                            self.forget = true;
+                        }
+                    });
                 });
             }
         });
@@ -391,7 +647,7 @@ impl App {
             s.change(active);
         }
         if s.cfg.flags() == 0 {
-            ui.colored_label(TEAL, "请至少选择一个共享项");
+            ui.colored_label(BLUE, "请至少选择一个共享项");
         }
         ui.horizontal(|ui| {
             let label = match (s.active, s.cfg.client, paired, s.online) {
@@ -413,11 +669,18 @@ impl App {
                     s.change(active)
                 }
             }
-            ui.label(&s.status);
+            let sharing = s.status.starts_with("共享中");
+            if !sharing {
+                ui.label(RichText::new(&s.status).small().color(MUTED));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.tray.is_some() && ui.small_button("收起到托盘").clicked() {
+                    ctx.send_viewport_cmd(View::Visible(false));
+                }
+            });
         });
         if !s.error.is_empty() {
             ui.colored_label(Color32::DARK_RED, &s.error);
         }
-        ui.weak("复制即发送，包含隐藏文件和敏感文字。仅连接可信设备。");
     }
 }

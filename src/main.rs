@@ -5,6 +5,7 @@ mod input;
 mod network;
 mod pair;
 mod ui;
+mod update;
 mod wire;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -19,6 +20,13 @@ fn main() -> Result<()> {
     if a.len() == 1 || a[1].starts_with("-psn_") {
         return ui::open();
     }
+    if a[1] == "--apply-update" && a.len() == 3 {
+        return update::apply(std::path::Path::new(&a[2]));
+    }
+    if a.len() == 3 && a[1] == "--updated-from" {
+        update::clean_previous(std::path::PathBuf::from(&a[2]));
+        return ui::open();
+    }
     if a[1] == "--session" {
         use std::io::Read;
         let mut line = String::new();
@@ -27,7 +35,12 @@ fn main() -> Result<()> {
         let peer = c.peer.context("未配对")?;
         // 配置走匿名管道，父进程退出时立即结束共享。
         thread::spawn(|| {
-            let _ = std::io::stdin().read(&mut [0]);
+            let mut byte = [0];
+            while let Ok(1) = std::io::stdin().read(&mut byte) {
+                if byte[0] == b'F' {
+                    input::request_capture();
+                }
+            }
             std::process::exit(0)
         });
         return session(c.client, peer.ip, Some(c.right), peer.key, flags, true);
@@ -121,7 +134,7 @@ fn session(
             }
         });
         if client {
-            input::control(input, side)
+            input::control(input, side, managed)
         } else {
             input::accept(input)
         }

@@ -1,3 +1,6 @@
+#[cfg(target_os = "macos")]
+mod macos;
+
 use super::{Lane, edge::Edge};
 use anyhow::Result;
 use enigo::Mouse;
@@ -15,26 +18,133 @@ use winit::{
     window::{CursorGrabMode, Window},
 };
 
+use std::sync::atomic::{AtomicBool, Ordering};
+static REQUESTED: AtomicBool = AtomicBool::new(false);
+pub fn request_capture() {
+    REQUESTED.store(true, Ordering::Release)
+}
+
+// 主控端只需要读取本地指针，避免在每次重连时初始化模拟输入设备。
+#[cfg(target_os = "macos")]
+struct Pointer(core_graphics::event_source::CGEventSource);
+#[cfg(target_os = "macos")]
+impl Pointer {
+    fn new() -> Result<Self> {
+        use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+        CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
+            .map(Self)
+            .map_err(|_| anyhow::anyhow!("无法获取本机指针"))
+    }
+    fn main_display(&self) -> Result<(i32, i32)> {
+        let size = core_graphics::display::CGDisplay::main().bounds().size;
+        Ok((size.width as i32, size.height as i32))
+    }
+    fn location(&self) -> Result<(i32, i32)> {
+        let p = core_graphics::event::CGEvent::new(self.0.clone())
+            .map_err(|_| anyhow::anyhow!("无法读取指针位置"))?
+            .location();
+        Ok((p.x.floor() as i32, p.y.floor() as i32))
+    }
+    fn home(&self, x: i32, y: i32) {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i32;
+        }
+        // The warp uses the worker's default event source. Limit the override to this warp.
+        let suppression_changed = unsafe { CGSetLocalEventsSuppressionInterval(0.) } == 0;
+        let _ = core_graphics::display::CGDisplay::warp_mouse_cursor_position(
+            core_graphics::geometry::CGPoint::new(x.into(), y.into()),
+        );
+        if suppression_changed {
+            let _ = unsafe { CGSetLocalEventsSuppressionInterval(0.25) };
+        }
+    }
+}
+
+#[derive(Default)]
+struct PressedInputs {
+    buttons: Vec<Button>,
+    keys: Vec<Key>,
+    raw_keys: Vec<u16>,
+}
+
+impl PressedInputs {
+    fn update<T: Copy + PartialEq>(
+        pressed: &mut Vec<T>,
+        value: T,
+        direction: enigo::Direction,
+    ) -> bool {
+        let held = pressed.iter().position(|item| *item == value);
+        match (direction, held) {
+            (Press, None) => pressed.push(value),
+            (Release | Click, Some(index)) => {
+                pressed.remove(index);
+            }
+            (Release, None) => return false,
+            _ => {}
+        }
+        true
+    }
+
+    fn dispatch(
+        &mut self,
+        token: Option<Token>,
+        mut emit: impl FnMut(&Token) -> Result<()>,
+    ) -> Result<()> {
+        match token {
+            Some(token) => {
+                let forward = match &token {
+                    Token::Button(button, direction) => {
+                        Self::update(&mut self.buttons, *button, *direction)
+                    }
+                    Token::Key(key, direction) => Self::update(&mut self.keys, *key, *direction),
+                    Token::Raw(key, direction) => {
+                        Self::update(&mut self.raw_keys, *key, *direction)
+                    }
+                    _ => true,
+                };
+                if forward {
+                    emit(&token)?;
+                }
+            }
+            None => {
+                for button in self.buttons.drain(..).rev() {
+                    emit(&Token::Button(button, Release))?;
+                }
+                for key in self.keys.drain(..).rev() {
+                    emit(&Token::Key(key, Release))?;
+                }
+                for key in self.raw_keys.drain(..).rev() {
+                    emit(&Token::Raw(key, Release))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, lane: &mut Lane, token: Option<Token>) -> Result<()> {
+        // A legacy receiver interprets null as a release of every mouse button.
+        self.dispatch(token, |token| lane.write_blob(&serde_json::to_vec(token)?))
+    }
+}
+
 pub fn accept(mut lane: Lane) -> Result<()> {
     eprintln!("已允许配对电脑控制本机，Ctrl+C 停止");
     let mut sink = Enigo::new(&Default::default())?;
     let (w, h) = sink.main_display()?;
     lane.put(w as u64)?;
     lane.put(h as u64)?;
-    loop {
-        let bytes = lane.blob(512)?;
-        let event: Option<Token> = serde_json::from_slice(&bytes)?;
-        if let Some(t) = event {
-            sink.execute(&t)?
-        } else {
-            for b in [Button::Left, Button::Right, Button::Middle] {
-                sink.execute(&Token::Button(b, Release))?;
-            }
-            drop(sink);
-            sink = Enigo::new(&Default::default())?;
+    let mut pressed = PressedInputs::default();
+    let result = (|| -> Result<()> {
+        loop {
+            let token = serde_json::from_slice(&lane.blob(512)?)?;
+            pressed.dispatch(token, |token| Ok(sink.execute(token)?))?;
         }
-    }
+    })();
+    let released = pressed.dispatch(None, |token| Ok(sink.execute(token)?));
+    result.and(released)
 }
+
 fn map(k: K) -> Option<Key> {
     use Key::{
         Alt, Backspace, Control, Delete, DownArrow, LeftArrow, Meta, Return, RightArrow, Shift,
@@ -61,6 +171,18 @@ fn map(k: K) -> Option<Key> {
         }
         K::Comma => Unicode(','),
         K::Period => Unicode('.'),
+        K::F1 => Key::F1,
+        K::F2 => Key::F2,
+        K::F3 => Key::F3,
+        K::F4 => Key::F4,
+        K::F5 => Key::F5,
+        K::F6 => Key::F6,
+        K::F7 => Key::F7,
+        K::F8 => Key::F8,
+        K::F9 => Key::F9,
+        K::F10 => Key::F10,
+        K::F11 => Key::F11,
+        K::F12 => Key::F12,
         K::Slash => Unicode('/'),
         K::Minus => Unicode('-'),
         K::Equal => Unicode('='),
@@ -76,23 +198,44 @@ fn map(k: K) -> Option<Key> {
         }
     })
 }
-fn grab(win: &Window) -> bool {
-    // 先将指针放到控制窗口内，避免在原应用上触发点击。
-    let size = win.inner_size();
-    if win
-        .set_cursor_position(winit::dpi::PhysicalPosition::new(
-            size.width / 2,
-            size.height / 2,
-        ))
-        .is_err()
-    {
-        return false;
+#[cfg(target_os = "macos")]
+fn grab_cursor(win: &Window) -> Result<()> {
+    use core_graphics::{display::CGDisplay, geometry::CGPoint};
+
+    let scale = win.scale_factor();
+    let origin = win.inner_position()?.to_logical::<f64>(scale);
+    let size = win.inner_size().to_logical::<f64>(scale);
+    // winit 的 set_cursor_position 会重新关联鼠标。先锁定，再直接定位到窗口内。
+    win.set_cursor_grab(CursorGrabMode::Locked)?;
+    if let Err(code) = CGDisplay::warp_mouse_cursor_position(CGPoint::new(
+        origin.x + size.width / 2.,
+        origin.y + size.height / 2.,
+    )) {
+        let _ = win.set_cursor_grab(CursorGrabMode::None);
+        anyhow::bail!("无法将指针移入控制窗口，Core Graphics 错误 {code}");
     }
-    if win
-        .set_cursor_grab(CursorGrabMode::Locked)
-        .or_else(|_| win.set_cursor_grab(CursorGrabMode::Confined))
-        .is_err()
-    {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn grab_cursor(win: &Window) -> Result<()> {
+    let size = win.inner_size();
+    win.set_cursor_position(winit::dpi::PhysicalPosition::new(
+        size.width / 2,
+        size.height / 2,
+    ))?;
+    win.set_cursor_grab(CursorGrabMode::Locked)
+        .or_else(|_| win.set_cursor_grab(CursorGrabMode::Confined))?;
+    Ok(())
+}
+
+fn grab(win: &Window, managed: bool) -> bool {
+    if let Err(error) = grab_cursor(win) {
+        eprintln!("无法捕获本机指针：{error:#}");
+        if managed {
+            win.set_visible(false);
+            println!("capture_failed");
+        }
         return false;
     }
     win.set_cursor_visible(false);
@@ -101,10 +244,17 @@ fn grab(win: &Window) -> bool {
 }
 
 #[allow(deprecated)]
-pub fn control(mut lane: Lane, side: Option<bool>) -> Result<()> {
+pub fn control(mut lane: Lane, side: Option<bool>, managed: bool) -> Result<()> {
     let remote = (lane.number()? as i32, lane.number()? as i32);
     anyhow::ensure!(remote.0 >= 32 && remote.1 >= 32);
+    #[cfg(target_os = "macos")]
+    if managed && let Some(right) = side {
+        return macos::control(lane, right, remote);
+    }
     let mut auto = if let Some(right) = side {
+        #[cfg(target_os = "macos")]
+        let mouse = Pointer::new()?;
+        #[cfg(windows)]
         let mouse = Enigo::new(&Default::default())?;
         let local = mouse.main_display()?;
         anyhow::ensure!(local.0 >= 32 && local.1 >= 32);
@@ -120,13 +270,16 @@ pub fn control(mut lane: Lane, side: Option<bool>) -> Result<()> {
     };
     let win = events.create_window(
         Window::default_attributes()
+            .with_visible(!managed)
             .with_title(idle)
             .with_inner_size(winit::dpi::LogicalSize::new(350, 64)),
     )?;
-    let mut active = false;
+    let mut active_since = None;
     let mut pending = 0f32;
     let mut requested = None;
+    let mut pressed = PressedInputs::default();
     events.run(move |event, target| {
+        let active = active_since.is_some();
         let dir = |state| {
             if state == ElementState::Pressed {
                 Press
@@ -142,7 +295,12 @@ pub fn control(mut lane: Lane, side: Option<bool>) -> Result<()> {
                     now + Duration::from_millis(8),
                 ));
                 let Ok(point) = mouse.location() else { return };
-                if requested.is_none() && edge.ready(point, now) {
+                if requested.is_none()
+                    && (REQUESTED.swap(false, Ordering::AcqRel) || edge.ready(point, now))
+                {
+                    if managed {
+                        win.set_visible(true);
+                    }
                     win.set_minimized(false);
                     win.focus_window();
                     requested = Some((now, point.1));
@@ -151,6 +309,10 @@ pub fn control(mut lane: Lane, side: Option<bool>) -> Result<()> {
                 if now.duration_since(start) > Duration::from_millis(350) {
                     requested = None;
                     edge.enter(y);
+                    if managed {
+                        win.set_visible(false);
+                        println!("focus_failed");
+                    }
                     return;
                 }
                 if !win.has_focus() {
@@ -158,15 +320,24 @@ pub fn control(mut lane: Lane, side: Option<bool>) -> Result<()> {
                 }
                 requested = None;
                 let (x, y) = edge.enter(y);
-                if !grab(&win) {
+                if !grab(&win, managed) {
                     return;
                 }
-                active = true;
+                active_since = Some(Instant::now());
                 target.set_control_flow(winit::event_loop::ControlFlow::Wait);
                 Some(Token::MoveMouse(x, y, Coordinate::Abs))
             }
             Event::WindowEvent { event, .. } => match event {
+                WindowEvent::CloseRequested if managed => {
+                    requested = None;
+                    if !active {
+                        win.set_visible(false);
+                        return;
+                    }
+                    None
+                }
                 WindowEvent::CloseRequested => {
+                    let _ = pressed.send(&mut lane, None);
                     target.exit();
                     return;
                 }
@@ -181,10 +352,10 @@ pub fn control(mut lane: Lane, side: Option<bool>) -> Result<()> {
                     ..
                 } if !active => {
                     requested = None;
-                    if !grab(&win) {
+                    if !grab(&win, managed) {
                         return;
                     }
-                    active = true;
+                    active_since = Some(Instant::now());
                     if let Some((mouse, edge)) = &mut auto {
                         let (x, y) = edge.enter(mouse.location().unwrap_or_default().1);
                         Some(Token::MoveMouse(x, y, Coordinate::Abs))
@@ -192,8 +363,8 @@ pub fn control(mut lane: Lane, side: Option<bool>) -> Result<()> {
                         return;
                     }
                 }
-                WindowEvent::Focused(false)
-                | WindowEvent::KeyboardInput {
+                WindowEvent::Focused(false) if active && !win.has_focus() => None,
+                WindowEvent::KeyboardInput {
                     event:
                         KeyEvent {
                             physical_key: PhysicalKey::Code(K::Escape),
@@ -244,7 +415,11 @@ pub fn control(mut lane: Lane, side: Option<bool>) -> Result<()> {
                 ..
             } if active => {
                 if let Some((_, edge)) = &mut auto {
-                    edge.motion(dx, dy)
+                    // macOS 切换窗口并定位指针时，排队的反向位移可能立即越过共享边缘。
+                    // 短暂限制返回判定，其他移动、点击和 Esc 仍即刻处理。
+                    let can_return = !cfg!(target_os = "macos")
+                        || active_since.unwrap().elapsed() >= Duration::from_millis(32);
+                    edge.motion(dx, dy, can_return)
                         .map(|(x, y)| Token::MoveMouse(x, y, Coordinate::Abs))
                 } else {
                     Some(Token::MoveMouse(
@@ -257,22 +432,68 @@ pub fn control(mut lane: Lane, side: Option<bool>) -> Result<()> {
             _ => return,
         };
         if token.is_none() {
-            active = false;
+            active_since = None;
             pending = 0.;
             let _ = win.set_cursor_grab(CursorGrabMode::None);
             win.set_cursor_visible(true);
             win.set_title(idle);
+            if managed {
+                win.set_visible(false);
+            }
             if let Some((mouse, edge)) = &mut auto {
                 let (x, y) = edge.home();
+                #[cfg(windows)]
                 let _ = mouse.move_mouse(x, y, Coordinate::Abs);
+                #[cfg(target_os = "macos")]
+                mouse.home(x, y);
             }
         }
-        if lane
-            .write_blob(&serde_json::to_vec(&token).unwrap())
-            .is_err()
-        {
+        if pressed.send(&mut lane, token).is_err() {
             target.exit()
         }
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_return_releases_only_inputs_that_were_pressed() -> Result<()> {
+        let mut pressed = PressedInputs::default();
+        let mut events = Vec::new();
+        for token in [
+            None,
+            Some(Token::Button(Button::Right, Release)),
+            Some(Token::Button(Button::Right, Press)),
+            Some(Token::Button(Button::Right, Release)),
+            Some(Token::Key(Key::Control, Press)),
+            Some(Token::Key(Key::Control, Press)),
+            Some(Token::Button(Button::Left, Press)),
+            None,
+            None,
+        ] {
+            pressed.dispatch(token, |token| {
+                events.push(serde_json::to_value(token)?);
+                Ok(())
+            })?;
+        }
+        assert_eq!(
+            events,
+            serde_json::json!([
+                {"Button": ["Right", "Press"]},
+                {"Button": ["Right", "Release"]},
+                {"Key": ["Control", "Press"]},
+                {"Key": ["Control", "Press"]},
+                {"Button": ["Left", "Press"]},
+                {"Button": ["Left", "Release"]},
+                {"Key": ["Control", "Release"]}
+            ])
+            .as_array()
+            .unwrap()
+            .as_slice()
+        );
+        Ok(())
+    }
 }
