@@ -50,21 +50,55 @@ pub struct Prepared {
 
 pub fn check() -> Result<Option<Version>> {
     let scratch = tempfile::tempdir()?;
-    let data = scratch.path().join("latest.json");
+    let latest = latest_version(scratch.path(), fetch_manifest, api_version)?;
+    let current = Version::parse(CURRENT_VERSION)?;
+    Ok((latest.pre.is_empty() && latest.build.is_empty() && latest > current).then_some(latest))
+}
+
+// 直接读取正式版签名清单，避免共享网络出口耗尽 GitHub 匿名 API 配额。
+// 备用 API 仅提供版本提示，安装前始终重新核验指定版本的签名和文件哈希。
+fn latest_version(
+    dir: &Path,
+    fetch: impl FnOnce(&str, &Path) -> Result<Manifest>,
+    api: impl FnOnce(&Path) -> Result<Version>,
+) -> Result<Version> {
+    let base = format!("https://github.com/{REPO}/releases/latest/download");
+    match fetch(&base, dir) {
+        Ok(manifest) => Ok(manifest.version),
+        Err(error) => {
+            api(dir).with_context(|| format!("无法读取更新清单（{error}），备用检查也失败"))
+        }
+    }
+}
+
+fn fetch_manifest(base: &str, dir: &Path) -> Result<Manifest> {
+    let info = dir.join("update.json");
+    let signature = dir.join("update.sig");
+    download(&format!("{base}/update.json"), &info, 16 << 10)?;
+    download(&format!("{base}/update.sig"), &signature, 1024)?;
+    let public_key = hex::decode(include_str!("../assets/update-public-key.hex").trim())?;
+    let key = VerifyingKey::from_bytes(
+        &public_key
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("无效的更新公钥"))?,
+    )?;
+    verified_manifest(&fs::read(info)?, &fs::read(signature)?, &key)
+}
+
+fn api_version(dir: &Path) -> Result<Version> {
+    let data = dir.join("latest.json");
     download(
         &format!("https://api.github.com/repos/{REPO}/releases/latest"),
         &data,
         1 << 20,
     )?;
     let release: Release = serde_json::from_slice(&fs::read(data)?)?;
-    let latest = Version::parse(
+    Ok(Version::parse(
         release
             .tag_name
             .strip_prefix('v')
             .context("版本标签格式不正确")?,
-    )?;
-    let current = Version::parse(CURRENT_VERSION)?;
-    Ok((latest.pre.is_empty() && latest.build.is_empty() && latest > current).then_some(latest))
+    )?)
 }
 
 fn download(url: &str, path: &Path, max_bytes: u64) -> Result<()> {
@@ -177,17 +211,7 @@ pub fn prepare(version: &Version) -> Result<Prepared> {
         .tempdir_in(parent)
         .context("无法写入应用所在目录，请将 MacWin 移到当前用户可写的位置")?;
     let base = format!("https://github.com/{REPO}/releases/download/v{version}");
-    let info = staging.path().join("update.json");
-    let signature = staging.path().join("update.sig");
-    download(&format!("{base}/update.json"), &info, 16 << 10)?;
-    download(&format!("{base}/update.sig"), &signature, 1024)?;
-    let public_key = hex::decode(include_str!("../assets/update-public-key.hex").trim())?;
-    let key = VerifyingKey::from_bytes(
-        &public_key
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("无效的更新公钥"))?,
-    )?;
-    let manifest = verified_manifest(&fs::read(info)?, &fs::read(signature)?, &key)?;
+    let manifest = fetch_manifest(&base, staging.path())?;
     ensure!(manifest.version == *version, "更新清单版本不一致");
     let expected = manifest
         .files
@@ -369,6 +393,53 @@ pub fn clean_previous(staging: PathBuf) {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn check_without_api_quota_and_fallback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let version = Version::new(0, 4, 4);
+        let result = latest_version(
+            dir.path(),
+            |url, _| {
+                assert!(url.ends_with("/releases/latest/download"));
+                Ok(Manifest {
+                    version: version.clone(),
+                    files: Default::default(),
+                })
+            },
+            |_| anyhow::bail!("403"),
+        )?;
+        assert_eq!(result, version);
+        assert_eq!(
+            latest_version(
+                dir.path(),
+                |_, _| anyhow::bail!("unavailable"),
+                |_| Ok(version.clone())
+            )?,
+            version
+        );
+        assert!(
+            latest_version(
+                dir.path(),
+                |_, _| anyhow::bail!("unavailable"),
+                |_| anyhow::bail!("403")
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires access to a published GitHub release"]
+    fn check_public_signed_release() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let version = latest_version(dir.path(), fetch_manifest, |_| {
+            anyhow::bail!("API disabled")
+        })?;
+        println!("verified {version}");
+        assert!(version >= Version::new(0, 4, 3));
+        Ok(())
+    }
 
     #[test]
     fn tampered_manifest_is_rejected() -> Result<()> {
