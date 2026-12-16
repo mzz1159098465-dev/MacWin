@@ -1,4 +1,5 @@
 mod clip;
+mod edge;
 mod input;
 mod wire;
 use anyhow::{Context, Result, ensure};
@@ -19,7 +20,7 @@ fn main() -> Result<()> {
     }
     ensure!(
         matches!(a.len(), 3 | 4),
-        "macwin key | macwin listen|connect 对方IPv4 [--input]"
+        "macwin key | macwin listen|connect 对方IPv4 [--input|--right|--left]"
     );
     let client = match a[1].as_str() {
         "connect" => true,
@@ -29,7 +30,12 @@ fn main() -> Result<()> {
     let peer: Ipv4Addr = a[2].parse()?;
     ensure!(peer.is_private() || peer.is_loopback(), "仅允许局域网 IPv4");
     let control = a.len() == 4;
-    ensure!(!control || a[3] == "--input");
+    let side = match a.get(3).map(String::as_str) {
+        None | Some("--input") => None,
+        Some("--right") if client => Some(true),
+        Some("--left") if client => Some(false),
+        _ => anyhow::bail!("listen 只需加 --input，connect 可选 --right 或 --left"),
+    };
     let mut key = [0; 32];
     hex::decode_to_slice(
         env::var("MACWIN_KEY").context("请设置 MACWIN_KEY")?.trim(),
@@ -40,7 +46,7 @@ fn main() -> Result<()> {
     } else {
         Some(TcpListener::bind(("0.0.0.0", 47831))?)
     };
-    let mut session = vec![1, control as u8];
+    let mut session = vec![0, control as u8, 2];
     let mut lanes = Vec::new();
     for id in 0..(2 + control as u8) {
         let socket = if let Some(l) = &listener {
@@ -78,7 +84,7 @@ fn main() -> Result<()> {
             }
         });
         if client {
-            input::control(input)
+            input::control(input, side)
         } else {
             input::accept(input)
         }

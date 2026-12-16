@@ -11,6 +11,8 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "tree.rs"]
+mod tree;
 const MAX: usize = 128 << 20;
 const LIMIT: u64 = 8 << 30;
 pub enum Clip {
@@ -38,7 +40,8 @@ fn valid(name: &str) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_uppercase();
-    !stem.is_empty()
+    !name.is_empty()
+        && (!stem.is_empty() || name.starts_with('.'))
         && !matches!(stem.as_str(), "CON" | "NUL" | "PRN" | "AUX")
         && !(stem.len() == 4 && stem.starts_with("COM") && stem.as_bytes()[3].is_ascii_digit())
         && !(stem.len() == 4 && stem.starts_with("LPT") && stem.as_bytes()[3].is_ascii_digit())
@@ -50,18 +53,6 @@ fn capture(c: &mut Clipboard) -> Result<Clip> {
     if let Ok(paths) = c.get().file_list()
         && !paths.is_empty()
     {
-        ensure!(paths.len() <= 256);
-        let mut total = 0;
-        for p in &paths {
-            let m = p.symlink_metadata()?;
-            ensure!(m.is_file(), "仅支持普通文件");
-            ensure!(
-                valid(p.file_name().and_then(|s| s.to_str()).unwrap_or("")),
-                "文件名不兼容"
-            );
-            total += m.len();
-            ensure!(total <= LIMIT);
-        }
         return Ok(Clip::Files(paths, None));
     }
     if let Ok(i) = c.get_image() {
@@ -73,36 +64,26 @@ fn capture(c: &mut Clipboard) -> Result<Clip> {
     Ok(Clip::Text(text))
 }
 fn send(l: &mut Lane, id: u64, item: Clip) -> Result<()> {
-    l.put(id)?;
     match item {
         Clip::Text(s) => {
+            l.put(id)?;
             l.put(0)?;
             l.write_blob(s.as_bytes())?;
         }
         Clip::Image(i) => {
+            l.put(id)?;
             l.put(1)?;
             l.put(i.width as u64)?;
             l.put(i.height as u64)?;
             l.write_blob(&lz4_flex::compress(&i.bytes))?;
         }
-        Clip::Files(paths, _) => {
-            l.put(2)?;
-            l.put(paths.len() as u64)?;
-            let mut buf = vec![0; 61440];
-            for p in paths {
-                ensure!(p.symlink_metadata()?.is_file());
-                let mut file = File::open(&p)?;
-                l.write_blob(p.file_name().unwrap().to_str().unwrap().as_bytes())?;
-                let mut left = file.metadata()?.len();
-                l.put(left)?;
-                while left > 0 {
-                    let n = buf.len().min(left as usize);
-                    file.read_exact(&mut buf[..n])?;
-                    l.send(&buf[..n])?;
-                    left -= n as u64;
-                }
+        Clip::Files(paths, _) => match tree::Plan::build(paths) {
+            Ok(plan) => {
+                l.put(id)?;
+                plan.send(l)?;
             }
-        }
+            Err(e) => eprintln!("已跳过文件批次 {e:#}"),
+        },
     }
     Ok(())
 }
@@ -121,31 +102,7 @@ fn receive(l: &mut Lane) -> Result<Clip> {
                 bytes: bytes.into(),
             })
         }
-        2 => {
-            let count = l.number()?;
-            ensure!((1..=256).contains(&count));
-            let dir = tempfile::Builder::new().prefix("macwin-").tempdir()?;
-            let mut paths = Vec::new();
-            let mut remaining = LIMIT;
-            let mut buf = vec![0; 61440];
-            for _ in 0..count {
-                let name = String::from_utf8(l.blob(1024)?)?;
-                ensure!(valid(&name));
-                let path = dir.path().join(name);
-                let mut f = File::create_new(&path)?;
-                let mut left = l.number()?;
-                ensure!(left <= remaining);
-                remaining -= left;
-                while left > 0 {
-                    let n = buf.len().min(left as usize);
-                    l.read(&mut buf[..n])?;
-                    f.write_all(&buf[..n])?;
-                    left -= n as u64;
-                }
-                paths.push(path);
-            }
-            Clip::Files(paths, Some(dir))
-        }
+        3 => tree::receive(l)?,
         _ => anyhow::bail!("未知格式"),
     })
 }
@@ -241,7 +198,7 @@ mod tests {
         net::{TcpListener, TcpStream},
         time::Instant,
     };
-    fn pair() -> (Lane, Lane) {
+    pub(super) fn pair() -> (Lane, Lane) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let t = thread::spawn(move || {
@@ -335,5 +292,44 @@ mod tests {
         let t = thread::spawn(move || Lane::open(l.accept().unwrap().0, &[7; 32], false, b"test"));
         assert!(Lane::open(TcpStream::connect(addr).unwrap(), &[8; 32], true, b"test").is_err());
         assert!(t.join().unwrap().is_err())
+    }
+}
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+    use std::fs;
+    #[test]
+    fn nested_and_empty() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("资料");
+        fs::create_dir_all(root.join("甲/空目录"))?;
+        fs::write(root.join("甲/.hidden"), b"abc")?;
+        let file = dir.path().join("test");
+        fs::write(&file, b"xyz")?;
+        let (mut a, mut b) = super::tests::pair();
+        let tx = thread::spawn(move || send(&mut a, 7, Clip::Files(vec![root, file], None)));
+        ensure!(b.number()? == 7);
+        let Clip::Files(paths, _dir) = receive(&mut b)? else {
+            unreachable!()
+        };
+        ensure!(paths.len() == 2 && paths[0].join("甲/空目录").is_dir());
+        ensure!(fs::read(paths[0].join("甲/.hidden"))? == b"abc" && fs::read(&paths[1])? == b"xyz");
+        tx.join().unwrap()
+    }
+    #[test]
+    fn bad_parent() -> Result<()> {
+        let (mut a, mut b) = super::tests::pair();
+        a.put(1)?;
+        a.put(1)?;
+        ensure!(tree::receive(&mut b).is_err());
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn reject_link() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("loop"))?;
+        ensure!(tree::Plan::build(vec![dir.path().to_owned()]).is_err());
+        Ok(())
     }
 }

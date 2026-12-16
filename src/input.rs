@@ -1,11 +1,13 @@
-use super::Lane;
+use super::{Lane, edge::Edge};
 use anyhow::Result;
+use enigo::Mouse;
 use enigo::{
     Axis, Button, Coordinate,
     Direction::*,
     Enigo, Key,
     agent::{Agent, Token},
 };
+use std::time::{Duration, Instant};
 use winit::{
     event::*,
     event_loop::EventLoop,
@@ -16,6 +18,9 @@ use winit::{
 pub fn accept(mut lane: Lane) -> Result<()> {
     eprintln!("已允许配对电脑控制本机，Ctrl+C 停止");
     let mut sink = Enigo::new(&Default::default())?;
+    let (w, h) = sink.main_display()?;
+    lane.put(w as u64)?;
+    lane.put(h as u64)?;
     loop {
         let bytes = lane.blob(512)?;
         let event: Option<Token> = serde_json::from_slice(&bytes)?;
@@ -71,10 +76,48 @@ fn map(k: K) -> Option<Key> {
         }
     })
 }
+fn grab(win: &Window) -> bool {
+    // 先将指针放到控制窗口内，避免在原应用上触发点击。
+    let size = win.inner_size();
+    if win
+        .set_cursor_position(winit::dpi::PhysicalPosition::new(
+            size.width / 2,
+            size.height / 2,
+        ))
+        .is_err()
+    {
+        return false;
+    }
+    if win
+        .set_cursor_grab(CursorGrabMode::Locked)
+        .or_else(|_| win.set_cursor_grab(CursorGrabMode::Confined))
+        .is_err()
+    {
+        return false;
+    }
+    win.set_cursor_visible(false);
+    win.set_title("MacWin · 正在控制 · Esc 返回");
+    true
+}
+
 #[allow(deprecated)]
-pub fn control(mut lane: Lane) -> Result<()> {
+pub fn control(mut lane: Lane, side: Option<bool>) -> Result<()> {
+    let remote = (lane.number()? as i32, lane.number()? as i32);
+    anyhow::ensure!(remote.0 >= 32 && remote.1 >= 32);
+    let mut auto = if let Some(right) = side {
+        let mouse = Enigo::new(&Default::default())?;
+        let local = mouse.main_display()?;
+        anyhow::ensure!(local.0 >= 32 && local.1 >= 32);
+        Some((mouse, Edge::new(right, local, remote)))
+    } else {
+        None
+    };
     let events = EventLoop::new()?;
-    let idle = "MacWin · F8 开始控制";
+    let idle = match side {
+        Some(true) => "MacWin · 右侧跨屏 · F8 手动",
+        Some(false) => "MacWin · 左侧跨屏 · F8 手动",
+        None => "MacWin · F8 开始控制",
+    };
     let win = events.create_window(
         Window::default_attributes()
             .with_title(idle)
@@ -82,6 +125,7 @@ pub fn control(mut lane: Lane) -> Result<()> {
     )?;
     let mut active = false;
     let mut pending = 0f32;
+    let mut requested = None;
     events.run(move |event, target| {
         let dir = |state| {
             if state == ElementState::Pressed {
@@ -91,6 +135,36 @@ pub fn control(mut lane: Lane) -> Result<()> {
             }
         };
         let token = match event {
+            Event::AboutToWait if !active && auto.is_some() => {
+                let (mouse, edge) = auto.as_mut().unwrap();
+                let now = Instant::now();
+                target.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                    now + Duration::from_millis(8),
+                ));
+                let Ok(point) = mouse.location() else { return };
+                if requested.is_none() && edge.ready(point, now) {
+                    win.set_minimized(false);
+                    win.focus_window();
+                    requested = Some((now, point.1));
+                }
+                let Some((start, y)) = requested else { return };
+                if now.duration_since(start) > Duration::from_millis(350) {
+                    requested = None;
+                    edge.enter(y);
+                    return;
+                }
+                if !win.has_focus() {
+                    return;
+                }
+                requested = None;
+                let (x, y) = edge.enter(y);
+                if !grab(&win) {
+                    return;
+                }
+                active = true;
+                target.set_control_flow(winit::event_loop::ControlFlow::Wait);
+                Some(Token::MoveMouse(x, y, Coordinate::Abs))
+            }
             Event::WindowEvent { event, .. } => match event {
                 WindowEvent::CloseRequested => {
                     target.exit();
@@ -106,18 +180,17 @@ pub fn control(mut lane: Lane) -> Result<()> {
                         },
                     ..
                 } if !active => {
-                    if win
-                        .set_cursor_grab(CursorGrabMode::Locked)
-                        .or_else(|_| win.set_cursor_grab(CursorGrabMode::Confined))
-                        .is_err()
-                    {
-                        eprintln!("无法锁定指针");
+                    requested = None;
+                    if !grab(&win) {
                         return;
                     }
-                    win.set_cursor_visible(false);
                     active = true;
-                    win.set_title("MacWin · 正在控制 · Esc 返回");
-                    return;
+                    if let Some((mouse, edge)) = &mut auto {
+                        let (x, y) = edge.enter(mouse.location().unwrap_or_default().1);
+                        Some(Token::MoveMouse(x, y, Coordinate::Abs))
+                    } else {
+                        return;
+                    }
                 }
                 WindowEvent::Focused(false)
                 | WindowEvent::KeyboardInput {
@@ -127,13 +200,7 @@ pub fn control(mut lane: Lane) -> Result<()> {
                             ..
                         },
                     ..
-                } if active => {
-                    active = false;
-                    let _ = win.set_cursor_grab(CursorGrabMode::None);
-                    win.set_cursor_visible(true);
-                    win.set_title(idle);
-                    None
-                }
+                } if active => None,
                 WindowEvent::KeyboardInput {
                     event:
                         KeyEvent {
@@ -171,16 +238,35 @@ pub fn control(mut lane: Lane) -> Result<()> {
                 }
                 _ => return,
             },
+
             Event::DeviceEvent {
-                event: DeviceEvent::MouseMotion { delta: (x, y) },
+                event: DeviceEvent::MouseMotion { delta: (dx, dy) },
                 ..
-            } if active => Some(Token::MoveMouse(
-                x.round() as i32,
-                y.round() as i32,
-                Coordinate::Rel,
-            )),
+            } if active => {
+                if let Some((_, edge)) = &mut auto {
+                    edge.motion(dx, dy)
+                        .map(|(x, y)| Token::MoveMouse(x, y, Coordinate::Abs))
+                } else {
+                    Some(Token::MoveMouse(
+                        dx.round() as i32,
+                        dy.round() as i32,
+                        Coordinate::Rel,
+                    ))
+                }
+            }
             _ => return,
         };
+        if token.is_none() {
+            active = false;
+            pending = 0.;
+            let _ = win.set_cursor_grab(CursorGrabMode::None);
+            win.set_cursor_visible(true);
+            win.set_title(idle);
+            if let Some((mouse, edge)) = &mut auto {
+                let (x, y) = edge.home();
+                let _ = mouse.move_mouse(x, y, Coordinate::Abs);
+            }
+        }
         if lane
             .write_blob(&serde_json::to_vec(&token).unwrap())
             .is_err()
