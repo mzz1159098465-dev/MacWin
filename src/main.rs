@@ -1,0 +1,88 @@
+mod clip;
+mod input;
+mod wire;
+use anyhow::{Context, Result, ensure};
+use std::{
+    env,
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    thread,
+};
+use wire::Lane;
+
+fn main() -> Result<()> {
+    let a: Vec<_> = env::args().collect();
+    if a.get(1).map(String::as_str) == Some("key") {
+        let mut key = [0; 32];
+        getrandom::fill(&mut key).map_err(|e| anyhow::anyhow!("{e}"))?;
+        println!("{}", hex::encode(key));
+        return Ok(());
+    }
+    ensure!(
+        matches!(a.len(), 3 | 4),
+        "macwin key | macwin listen|connect 对方IPv4 [--input]"
+    );
+    let client = match a[1].as_str() {
+        "connect" => true,
+        "listen" => false,
+        _ => anyhow::bail!("使用 listen 或 connect"),
+    };
+    let peer: Ipv4Addr = a[2].parse()?;
+    ensure!(peer.is_private() || peer.is_loopback(), "仅允许局域网 IPv4");
+    let control = a.len() == 4;
+    ensure!(!control || a[3] == "--input");
+    let mut key = [0; 32];
+    hex::decode_to_slice(
+        env::var("MACWIN_KEY").context("请设置 MACWIN_KEY")?.trim(),
+        &mut key,
+    )?;
+    let listener = if client {
+        None
+    } else {
+        Some(TcpListener::bind(("0.0.0.0", 47831))?)
+    };
+    let mut session = vec![1, control as u8];
+    let mut lanes = Vec::new();
+    for id in 0..(2 + control as u8) {
+        let socket = if let Some(l) = &listener {
+            loop {
+                let (s, addr) = l.accept()?;
+                if addr.ip() == peer {
+                    break s;
+                }
+            }
+        } else {
+            TcpStream::connect((peer, 47831))?
+        };
+        session[0] = id;
+        let mut lane = Lane::open(socket, &key, client, &session)?;
+        if id == 0 {
+            let mut tag = [0; 16];
+            if client {
+                getrandom::fill(&mut tag).map_err(|e| anyhow::anyhow!("{e}"))?;
+                lane.send(&tag)?
+            } else {
+                lane.read(&mut tag)?
+            }
+            session.extend(tag);
+        }
+        lanes.push(lane);
+    }
+    drop(listener);
+    let fast = lanes.remove(0);
+    let bulk = lanes.remove(0);
+    if let Some(input) = lanes.pop() {
+        thread::spawn(move || {
+            if let Err(e) = clip::run(fast, bulk) {
+                eprintln!("{e:#}");
+                std::process::exit(1)
+            }
+        });
+        if client {
+            input::control(input)
+        } else {
+            input::accept(input)
+        }
+    } else {
+        clip::run(fast, bulk)
+    }
+}

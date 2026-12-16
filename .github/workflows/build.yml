@@ -1,0 +1,22 @@
+name: MacWin
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            bin: macwin.exe
+          - os: macos-latest
+            bin: macwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macwin-${{ matrix.os }}
+          path: target/release/${{ matrix.bin }}
