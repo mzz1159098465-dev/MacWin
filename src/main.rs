@@ -55,7 +55,15 @@ fn main() -> Result<()> {
             let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
             std::process::exit(0)
         });
-        return session(c.client, peer.ip, Some(c.right), peer.key, flags, true);
+        return session(
+            c.client,
+            peer.ip,
+            Some(c.right),
+            peer.key,
+            flags,
+            true,
+            c.mapping,
+        );
     }
     if a.get(1).map(String::as_str) == Some("key") {
         let mut key = [0; 32];
@@ -86,7 +94,18 @@ fn main() -> Result<()> {
         env::var("MACWIN_KEY").context("请设置 MACWIN_KEY")?.trim(),
         &mut key,
     )?;
-    session(client, peer, side, key, 6 | control as u8, false)
+    session(
+        client,
+        peer,
+        side,
+        key,
+        6 | control as u8,
+        false,
+        pair::Mapping {
+            command: pair::CommandMode::Windows,
+            ..Default::default()
+        },
+    )
 }
 fn session(
     client: bool,
@@ -95,6 +114,7 @@ fn session(
     key: [u8; 32],
     flags: u8,
     managed: bool,
+    mapping: pair::Mapping,
 ) -> Result<()> {
     let control = flags & 1 != 0;
     let listener = if client {
@@ -149,7 +169,7 @@ fn session(
             input.timeout(std::time::Duration::from_secs(5))?;
         }
         if client {
-            input::control(input, side, managed, flags)
+            input::control(input, side, managed, flags, mapping)
         } else {
             input::accept(input, flags)
         }

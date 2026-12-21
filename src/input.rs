@@ -285,7 +285,13 @@ fn grab(win: &Window, managed: bool) -> bool {
 }
 
 #[allow(deprecated)]
-pub fn control(mut lane: Lane, side: Option<bool>, managed: bool, flags: u8) -> Result<()> {
+pub fn control(
+    mut lane: Lane,
+    side: Option<bool>,
+    managed: bool,
+    flags: u8,
+    _mapping: crate::pair::Mapping,
+) -> Result<()> {
     let notify_end = flags & crate::pair::CONTROL_END != 0;
     let heartbeat = flags & crate::pair::INPUT_HEARTBEAT != 0;
     let remote = (lane.number()? as i32, lane.number()? as i32);
@@ -305,7 +311,7 @@ pub fn control(mut lane: Lane, side: Option<bool>, managed: bool, flags: u8) -> 
     };
     #[cfg(target_os = "macos")]
     if managed && let Some(right) = side {
-        return macos::control(lane, right, remote, notify_end, monitor);
+        return macos::control(lane, right, remote, notify_end, monitor, _mapping);
     }
     let mut auto = if let Some(right) = side {
         #[cfg(target_os = "macos")]

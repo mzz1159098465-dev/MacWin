@@ -680,7 +680,7 @@ impl App {
             return;
         }
         let paired = s.cfg.peer.is_some();
-        let before = (s.cfg.client, s.cfg.flags(), s.cfg.right);
+        let before = (s.cfg.client, s.cfg.flags(), s.cfg.right, s.cfg.mapping);
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("设备与屏幕布局");
@@ -813,9 +813,30 @@ impl App {
                 }
             });
             #[cfg(target_os = "macos")]
+            if s.cfg.client && s.cfg.input {
+                use crate::pair::{CommandMode, SideButtons};
+                ui.collapsing("按键映射 · Mac 控制 Windows", |ui| {
+                    ui.label("Command 键（含鼠标模拟的快捷键）");
+                    ui.horizontal_wrapped(|ui| {
+                        let mode = &mut s.cfg.mapping.command;
+                        ui.selectable_value(mode, CommandMode::CopyPaste, "仅复制粘贴转 Ctrl");
+                        ui.selectable_value(mode, CommandMode::Windows, "全部转 Win");
+                        ui.selectable_value(mode, CommandMode::Control, "全部转 Ctrl");
+                    });
+                    ui.label("鼠标侧键 4 / 5（已绑定快捷键时保持关闭）");
+                    ui.horizontal_wrapped(|ui| {
+                        let mode = &mut s.cfg.mapping.buttons;
+                        ui.selectable_value(mode, SideButtons::Ignore, "关闭");
+                        ui.selectable_value(mode, SideButtons::CopyPaste, "复制 / 粘贴");
+                        ui.selectable_value(mode, SideButtons::PasteCopy, "粘贴 / 复制");
+                    });
+                    ui.small("修改后会重新连接，请避开文件传输。");
+                });
+            }
+            #[cfg(target_os = "macos")]
             self.input_permission_controls(ctx, ui, s);
         });
-        if before != (s.cfg.client, s.cfg.flags(), s.cfg.right) {
+        if before != (s.cfg.client, s.cfg.flags(), s.cfg.right, s.cfg.mapping) {
             let active = s.cfg.flags() != 0 && if paired { s.active } else { !s.cfg.client };
             s.change(active);
         }

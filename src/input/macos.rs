@@ -125,10 +125,110 @@ fn modifier_states(flags: Flags) -> [(Key, bool); MODIFIERS.len()] {
     MODIFIERS.map(|(mask, key)| (key, flags.intersects(mask)))
 }
 
+use crate::pair::{CommandMode, Mapping, SideButtons};
+
+#[derive(Default)]
+struct Keys {
+    sent: [bool; MODIFIERS.len()],
+    pending_command: bool,
+    used_command: bool,
+}
+
+impl Keys {
+    fn sync(&mut self, flags: Flags, out: &mut Vec<Token>) {
+        for (i, (key, down)) in modifier_states(flags).into_iter().enumerate() {
+            if self.sent[i] != down {
+                self.sent[i] = down;
+                out.push(Token::Key(key, direction(down)));
+            }
+        }
+    }
+
+    fn keyboard(
+        &mut self,
+        mode: CommandMode,
+        mut flags: Flags,
+        event: Option<(i64, bool)>,
+    ) -> Vec<Token> {
+        let mut out = Vec::new();
+        let cmd = Flags::CGEventFlagCommand;
+        let ctrl = Flags::CGEventFlagControl;
+        let command = flags.contains(cmd);
+        let key = event.and_then(|(code, down)| Some((map(physical_key(code)?)?, down)));
+        match mode {
+            CommandMode::Windows => (),
+            CommandMode::Control => {
+                if command {
+                    flags.remove(cmd);
+                    flags.insert(ctrl);
+                }
+            }
+            CommandMode::CopyPaste => {
+                // Delay Win until the chord is known. A mouse macro may only send
+                // flagged keydown/up, without separate modifier events.
+                if !command {
+                    if self.pending_command && !self.used_command {
+                        out.push(Token::Key(Key::Meta, Direction::Click));
+                    }
+                    self.pending_command = false;
+                    self.used_command = false;
+                } else if !self.sent[3] {
+                    flags.remove(cmd);
+                    if event.is_none() {
+                        self.pending_command = true;
+                    } else {
+                        self.used_command = true;
+                        let plain = !flags.intersects(
+                            ctrl | Flags::CGEventFlagShift | Flags::CGEventFlagAlternate,
+                        );
+                        if plain && matches!(key, Some((Key::Unicode('c' | 'v'), _))) {
+                            self.sync(flags, &mut out);
+                            if let Some((key, true)) = key {
+                                out.extend(self.shortcut(key));
+                            }
+                            return out;
+                        }
+                        if matches!(event, Some((_, true))) {
+                            flags.insert(cmd);
+                        }
+                    }
+                }
+            }
+        }
+        self.sync(flags, &mut out);
+        if let Some((key, down)) = key {
+            out.push(Token::Key(key, direction(down)));
+        }
+        out
+    }
+
+    fn shortcut(&self, key: Key) -> Vec<Token> {
+        use Direction::*;
+        let mut out = Vec::new();
+        if !self.sent[2] {
+            out.push(Token::Key(Key::Control, Press));
+        }
+        out.push(Token::Key(key, Click));
+        if !self.sent[2] {
+            out.push(Token::Key(Key::Control, Release));
+        }
+        out
+    }
+
+    fn side(&self, buttons: SideButtons, number: i64) -> Vec<Token> {
+        let c = match (buttons, number) {
+            (SideButtons::CopyPaste, 3) | (SideButtons::PasteCopy, 4) => 'c',
+            (SideButtons::CopyPaste, 4) | (SideButtons::PasteCopy, 3) => 'v',
+            _ => return Vec::new(),
+        };
+        self.shortcut(Key::Unicode(c))
+    }
+}
+
 struct Capture {
     started: Instant,
     scroll: f64,
-    modifiers: [bool; MODIFIERS.len()],
+    keys: Keys,
     _background_cursor: BackgroundCursor,
 }
 
@@ -144,7 +244,7 @@ impl Capture {
         Ok(Self {
             started: Instant::now(),
             scroll: 0.,
-            modifiers: [false; MODIFIERS.len()],
+            keys: Keys::default(),
             _background_cursor: background_cursor,
         })
     }
@@ -163,6 +263,7 @@ enum Outgoing {
 }
 
 struct State {
+    mapping: Mapping,
     mouse: Pointer,
     edge: Edge,
     capture: Option<Capture>,
@@ -223,18 +324,6 @@ impl State {
         }
     }
 
-    fn modifiers(&mut self, flags: Flags) {
-        for (i, (key, pressed)) in modifier_states(flags).into_iter().enumerate() {
-            let Some(capture) = &mut self.capture else {
-                return;
-            };
-            if pressed != capture.modifiers[i] {
-                capture.modifiers[i] = pressed;
-                self.send(Some(Token::Key(key, direction(pressed))));
-            }
-        }
-    }
-
     fn handle(&mut self, kind: u32, event: RawEvent) {
         use Event::*;
 
@@ -252,13 +341,11 @@ impl State {
                     return;
                 }
                 let flags = Flags::from_bits_retain(unsafe { CGEventGetFlags(event) });
-                self.modifiers(flags);
-                if k == FlagsChanged as u32 || self.capture.is_none() {
-                    return;
+                let key = (k != FlagsChanged as u32).then_some((code, k == KeyDown as u32));
+                for token in capture.keys.keyboard(self.mapping.command, flags, key) {
+                    self.send(Some(token));
                 }
-                physical_key(code)
-                    .and_then(map)
-                    .map(|key| Token::Key(key, direction(k == KeyDown as u32)))
+                return;
             }
             k if k == MouseMoved as u32
                 || k == LeftMouseDragged as u32
@@ -289,7 +376,14 @@ impl State {
                 (steps != 0).then_some(Token::Scroll(-steps, Axis::Vertical))
             }
             k => {
-                let button = match int(Field::MOUSE_EVENT_BUTTON_NUMBER) {
+                let number = int(Field::MOUSE_EVENT_BUTTON_NUMBER);
+                if k == OtherMouseDown as u32 && matches!(number, 3 | 4) {
+                    for token in capture.keys.side(self.mapping.buttons, number) {
+                        self.send(Some(token));
+                    }
+                    return;
+                }
+                let button = match number {
                     0 => Button::Left,
                     1 => Button::Right,
                     2 => Button::Middle,
@@ -341,6 +435,7 @@ pub(super) fn control(
     remote: (i32, i32),
     notify_end: bool,
     monitor: Option<thread::JoinHandle<()>>,
+    mapping: Mapping,
 ) -> Result<()> {
     let mouse = Pointer::new()?;
     let local = mouse.main_display()?;
@@ -360,6 +455,7 @@ pub(super) fn control(
         pressed.send(&mut lane, None)
     });
     let state = RefCell::new(State {
+        mapping,
         mouse,
         edge: Edge::new(right, local, remote),
         capture: None,
@@ -561,5 +657,106 @@ mod tests {
             [(Key::Control, true), (Key::Meta, true)]
         );
         assert_eq!(physical_key(0x0f).and_then(map), Some(Key::Unicode('r')));
+    }
+}
+
+#[cfg(test)]
+mod mapping_tests {
+    use super::*;
+    use CommandMode::*;
+    use Direction::*;
+    const CMD: Flags = Flags::CGEventFlagCommand;
+
+    fn shortcut(c: char) -> Vec<Token> {
+        vec![
+            Token::Key(Key::Control, Press),
+            Token::Key(Key::Unicode(c), Click),
+            Token::Key(Key::Control, Release),
+        ]
+    }
+
+    #[test]
+    fn mouse_macro_without_modifier_events_is_balanced() {
+        let mut keys = Keys::default();
+        for (code, c) in [(8, 'c'), (9, 'v')] {
+            assert_eq!(
+                keys.keyboard(CopyPaste, CMD, Some((code, true))),
+                shortcut(c)
+            );
+            assert!(
+                keys.keyboard(CopyPaste, CMD, Some((code, false)))
+                    .is_empty()
+            );
+            assert_eq!(keys.sent, [false; 4]);
+        }
+    }
+
+    #[test]
+    fn held_command_can_copy_then_paste_without_opening_start() {
+        let mut keys = Keys::default();
+        assert!(keys.keyboard(CopyPaste, CMD, None).is_empty());
+        for (code, c) in [(8, 'c'), (9, 'v')] {
+            assert_eq!(
+                keys.keyboard(CopyPaste, CMD, Some((code, true))),
+                shortcut(c)
+            );
+            assert!(
+                keys.keyboard(CopyPaste, CMD, Some((code, false)))
+                    .is_empty()
+            );
+        }
+        assert!(keys.keyboard(CopyPaste, Flags::empty(), None).is_empty());
+    }
+
+    #[test]
+    fn command_alone_and_run_keep_windows_behavior() {
+        let mut keys = Keys::default();
+        keys.keyboard(CopyPaste, CMD, None);
+        assert_eq!(
+            keys.keyboard(CopyPaste, Flags::empty(), None),
+            vec![Token::Key(Key::Meta, Click)]
+        );
+        keys.keyboard(CopyPaste, CMD, None);
+        assert_eq!(
+            keys.keyboard(CopyPaste, CMD, Some((15, true))),
+            vec![
+                Token::Key(Key::Meta, Press),
+                Token::Key(Key::Unicode('r'), Press)
+            ]
+        );
+        keys.keyboard(CopyPaste, CMD, Some((15, false)));
+        assert_eq!(
+            keys.keyboard(CopyPaste, Flags::empty(), None),
+            vec![Token::Key(Key::Meta, Release)]
+        );
+    }
+
+    #[test]
+    fn side_buttons_and_physical_control() {
+        let mut keys = Keys::default();
+        assert!(keys.side(SideButtons::Ignore, 3).is_empty());
+        assert_eq!(keys.side(SideButtons::CopyPaste, 3), shortcut('c'));
+        assert_eq!(keys.side(SideButtons::CopyPaste, 4), shortcut('v'));
+        assert_eq!(keys.side(SideButtons::PasteCopy, 4), shortcut('c'));
+        assert_eq!(
+            keys.keyboard(Control, CMD, None),
+            vec![Token::Key(Key::Control, Press)]
+        );
+        assert!(
+            keys.keyboard(Control, Flags::CGEventFlagControl, None)
+                .is_empty()
+        );
+        assert_eq!(
+            keys.side(SideButtons::PasteCopy, 3),
+            vec![Token::Key(Key::Unicode('v'), Click)]
+        );
+        assert_eq!(
+            keys.keyboard(Control, Flags::empty(), None),
+            vec![Token::Key(Key::Control, Release)]
+        );
+        assert_eq!(
+            keys.keyboard(Windows, CMD, None),
+            vec![Token::Key(Key::Meta, Press)]
+        );
     }
 }

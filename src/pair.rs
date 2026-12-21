@@ -16,6 +16,26 @@ pub struct Peer {
     pub key: [u8; 32],
     pub ip: Ipv4Addr,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommandMode {
+    Windows,
+    #[default]
+    CopyPaste,
+    Control,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SideButtons {
+    #[default]
+    Ignore,
+    CopyPaste,
+    PasteCopy,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mapping {
+    pub command: CommandMode,
+    pub buttons: SideButtons,
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     pub id: [u8; 16],
@@ -24,6 +44,8 @@ pub struct Config {
     pub right: bool,
     pub auto: bool,
     pub input: bool,
+    #[serde(default)]
+    pub mapping: Mapping,
     pub clip: bool,
     pub files: bool,
 }
@@ -44,6 +66,7 @@ impl Config {
             right: true,
             auto: true,
             input: true,
+            mapping: Mapping::default(),
             clip: true,
             files: true,
         };
@@ -192,4 +215,22 @@ mod tests {
         assert!(pair(y, false, [2; 16], |_| false).is_err());
         assert!(t.join().unwrap().is_err())
     }
+}
+
+#[test]
+fn mapping_migrates_and_persists() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("device.json");
+    let cfg = Config::load(&path)?;
+    let mut old = serde_json::to_value(&cfg)?;
+    old.as_object_mut().unwrap().remove("mapping");
+    fs::write(&path, serde_json::to_vec(&old)?)?;
+    let mut migrated = Config::load(&path)?;
+    assert_eq!(migrated.id, cfg.id);
+    assert_eq!(migrated.mapping.command, CommandMode::CopyPaste);
+    migrated.mapping.buttons = SideButtons::PasteCopy;
+    migrated.mapping.command = CommandMode::Control;
+    migrated.save(&path)?;
+    assert_eq!(Config::load(&path)?.mapping, migrated.mapping);
+    Ok(())
 }
