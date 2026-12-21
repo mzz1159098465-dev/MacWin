@@ -223,6 +223,7 @@ fn map(k: K) -> Option<Key> {
         K::F10 => Key::F10,
         K::F11 => Key::F11,
         K::F12 => Key::F12,
+        K::Backslash | K::IntlBackslash => Unicode('\\'),
         K::Slash => Unicode('/'),
         K::Minus => Unicode('-'),
         K::Equal => Unicode('='),

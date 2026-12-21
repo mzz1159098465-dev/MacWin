@@ -489,6 +489,7 @@ fn physical_key(code: i64) -> Option<K> {
         0x25 => K::KeyL,
         0x26 => K::KeyJ,
         0x28 => K::KeyK,
+        0x2a => K::Backslash,
         0x2b => K::Comma,
         0x2c => K::Slash,
         0x2d => K::KeyN,
@@ -521,6 +522,18 @@ fn physical_key(code: i64) -> Option<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backslash_uses_physical_key_with_or_without_shift() {
+        assert_eq!(physical_key(0x2a).and_then(map), Some(Key::Unicode('\\')));
+        assert_eq!(
+            modifier_states(Flags::CGEventFlagShift)
+                .iter()
+                .find(|(k, _)| *k == Key::Shift)
+                .map(|(_, down)| *down),
+            Some(true)
+        );
+    }
 
     #[test]
     fn command_forwards_windows_key_independently_of_control() {

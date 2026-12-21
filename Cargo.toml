@@ -1,6 +1,6 @@
 [package]
 name = "macwin"
-version = "0.4.4"
+version = "0.4.5"
 description = "Share input, clipboard and files between Mac and Windows on a local network"
 repository = "https://github.com/mzz1159098465-dev/MacWin"
 license = "MIT"
@@ -41,4 +41,4 @@ strip = true
 lto = "thin"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }

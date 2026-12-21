@@ -18,6 +18,12 @@ use std::{
 use wire::Lane;
 
 fn main() -> Result<()> {
+    // Both the UI and its --session child must outlive ordinary applications.
+    // 0x100 is the last application level. Never veto shutdown.
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Threading::SetProcessShutdownParameters(0x100, 0);
+    }
     let a: Vec<_> = env::args().collect();
     if a.len() == 1 || a[1].starts_with("-psn_") {
         return ui::open();

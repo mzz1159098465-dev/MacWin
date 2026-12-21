@@ -149,11 +149,48 @@ fn tray(ctx: egui::Context) -> Result<TrayIcon> {
         )?)
         .build()?)
 }
+// A per-user, per-session lock also works between elevated and normal launches.
+// The second launch may only ask to reveal the UI. Never accept commands or paths.
+#[cfg(windows)]
+fn claim_window(dir: &std::path::Path) -> Result<Option<(std::fs::File, std::path::PathBuf)>> {
+    use windows_sys::Win32::System::{
+        RemoteDesktop::ProcessIdToSessionId, Threading::GetCurrentProcessId,
+    };
+    let mut id = 0;
+    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut id) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    std::fs::create_dir_all(dir)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(format!("window-{id}.lock")))?;
+    let signal = dir.join(format!("show-{id}"));
+    match lock.try_lock() {
+        Ok(()) => Ok(Some((lock, signal))),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            match std::fs::create_dir(signal) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e.into()),
+            }
+            Ok(None)
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 pub fn open() -> Result<()> {
     let path = directories::ProjectDirs::from("dev", "MacWin", "MacWin")
         .context("配置目录不可用")?
         .config_dir()
         .join("device.json");
+    #[cfg(windows)]
+    let Some((_window_lock, signal)) = claim_window(path.parent().unwrap())? else {
+        return Ok(());
+    };
     let cfg = Config::load(&path)?;
     let ip = cfg
         .peer
@@ -208,6 +245,18 @@ pub fn open() -> Result<()> {
         options,
         Box::new(move |cc| {
             let ctx = &cc.egui_ctx;
+            #[cfg(windows)]
+            {
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        if signal.is_dir() && std::fs::remove_dir(&signal).is_ok() {
+                            show(&ctx);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                    }
+                });
+            }
             fonts(ctx);
             let mut v = egui::Visuals::light();
             v.panel_fill = Color32::from_rgb(245, 245, 247);
@@ -807,4 +856,17 @@ impl App {
             ui.colored_label(Color32::DARK_RED, &s.error);
         }
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn second_launch_requests_window_then_allows_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, signal) = claim_window(dir.path()).unwrap().unwrap();
+    assert!(claim_window(dir.path()).unwrap().is_none());
+    assert!(claim_window(dir.path()).unwrap().is_none());
+    assert!(signal.is_dir());
+    std::fs::remove_dir(signal).unwrap();
+    drop(owner);
+    assert!(claim_window(dir.path()).unwrap().is_some());
 }
