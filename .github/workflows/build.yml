@@ -44,10 +44,17 @@ jobs:
           if-no-files-found: error
 
   prelogin-candidate-check:
-    if: github.ref == 'refs/heads/feature/prelogin-service'
+    if: github.ref == 'refs/heads/feature/prelogin-service' || (startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-rc.'))
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - shell: pwsh
+        run: |
+          Get-ChildItem scripts/*prelogin-candidate.ps1 | ForEach-Object {
+            $tokens=$null; $errors=$null
+            $null=[System.Management.Automation.Language.Parser]::ParseFile($_.FullName,[ref]$tokens,[ref]$errors)
+            if($errors.Count){throw ($errors | Out-String)}
+          }
       - run: cargo test --locked --release --features prelogin-service --target x86_64-pc-windows-msvc
       - run: cargo build --locked --release --features prelogin-service --target x86_64-pc-windows-msvc
       - uses: actions/upload-artifact@v4
