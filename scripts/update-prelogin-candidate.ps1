@@ -15,6 +15,29 @@ if(!$ApproveManualCandidate -or !$principal.IsInRole([Security.Principal.Windows
 if((Get-CimInstance Win32_ComputerSystem).UserName -ne $WindowsAccount){throw 'Target console user does not match the authorized account.'}
 $admin=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544');$system=[Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 $sid=([Security.Principal.NTAccount]::new($WindowsAccount)).Translate([Security.Principal.SecurityIdentifier]).Value
+# The console account remains logged on during Win+L. Read the explicit WTS
+# lock flag before accepting a worker; do not infer lock status from username.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class MacWinConsoleState {
+ [DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId();
+ [DllImport("wtsapi32.dll", CharSet=CharSet.Unicode)] static extern bool WTSQuerySessionInformationW(IntPtr server,uint id,int info,out IntPtr p,out uint length);
+ [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr p);
+ public static int LockFlag(){
+  if(!Environment.Is64BitProcess)return -1;
+  uint id=WTSGetActiveConsoleSessionId(); if(id==0||id==UInt32.MaxValue)return -1;
+  IntPtr p;uint len;if(!WTSQuerySessionInformationW(IntPtr.Zero,id,25,out p,out len)||p==IntPtr.Zero)return -1;
+  try {
+   // WTSINFOEXW / WTSINFOEX_LEVEL1_W on the supported x64 target.
+   if(len<20||Marshal.ReadInt32(p,0)!=1||unchecked((uint)Marshal.ReadInt32(p,8))!=id||Marshal.ReadInt32(p,12)!=0)return -1;
+   int flag=Marshal.ReadInt32(p,16);return (flag==0||flag==1)?flag:-1;
+  }finally{WTSFreeMemory(p);}
+ }
+}
+'@
+if([MacWinConsoleState]::LockFlag() -lt 0){throw 'Unable to verify current console lock state.'}
+
 $root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'MacWin-Prelogin'
 $program=Join-Path $root 'MacWin.exe';$ownerFile=Join-Path $root 'owner.sid'
 $name='MacWinPrelogin'; $service=Get-CimInstance Win32_Service -Filter "Name='$name'"
@@ -54,7 +77,12 @@ try {
  Start-Service -Name $name;Start-Sleep -Seconds 2
  if((Get-Service $name).Status -ne 'Running'){throw 'Updated service did not stay running.'}
  $wrong=@(Get-CimInstance Win32_Process | Where-Object {$_.ExecutablePath -eq $program -and $_.SessionId -ne 0})
- if($wrong.Count){throw 'Unexpected privileged worker while logged on.'}
+ if($wrong.Count){
+  # A worker is expected for the explicitly authorized locked owner. If
+  # unlock just happened, allow the brief service shutdown handoff only.
+  if([MacWinConsoleState]::LockFlag() -ne 0){Start-Sleep -Milliseconds 800;$wrong=@(Get-CimInstance Win32_Process | Where-Object {$_.ExecutablePath -eq $program -and $_.SessionId -ne 0})}
+  if($wrong.Count -and ([MacWinConsoleState]::LockFlag() -ne 0 -or @($wrong | Where-Object {$_.SessionId -ne [MacWinConsoleState]::WTSGetActiveConsoleSessionId()}).Count)){throw 'Unexpected privileged worker outside the verified locked console.'}
+ }
  Start-ScheduledTask -TaskName $TaskName
  $deadline=(Get-Date).AddSeconds(15)
  do {Start-Sleep -Milliseconds 500;$receiver=@(Get-CimInstance Win32_Process | Where-Object {$_.ExecutablePath -eq $ExistingApplication -and $_.SessionId -ne 0})} while(!$receiver.Count -and (Get-Date) -lt $deadline)
