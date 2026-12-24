@@ -6,6 +6,8 @@ mod network;
 mod pair;
 #[cfg(target_os = "macos")]
 mod permissions;
+#[cfg(all(windows, feature = "prelogin-service"))]
+mod prelogin;
 mod ui;
 mod update;
 mod wire;
@@ -25,6 +27,17 @@ fn main() -> Result<()> {
         windows_sys::Win32::System::Threading::SetProcessShutdownParameters(0x100, 0);
     }
     let a: Vec<_> = env::args().collect();
+    #[cfg(all(windows, feature = "prelogin-service"))]
+    if a.len() == 2 {
+        match a[1].as_str() {
+            "--prelogin-service" => return prelogin::dispatch(),
+            "--prelogin-worker" => {
+                // Do not report parsed input data or secret configuration in an error.
+                return prelogin::worker().map_err(|_| anyhow::anyhow!("登录前工作进程结束"));
+            }
+            _ => {}
+        }
+    }
     if a.len() == 1 || a[1].starts_with("-psn_") {
         return ui::open();
     }

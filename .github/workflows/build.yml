@@ -1,7 +1,7 @@
 name: MacWin
 on:
   push:
-    branches: [main]
+    branches: [main, feature/prelogin-service]
     tags: ['v*']
   workflow_dispatch:
 
@@ -41,4 +41,17 @@ jobs:
         with:
           name: macwin-${{ matrix.target }}
           path: release/
+          if-no-files-found: error
+
+  prelogin-candidate-check:
+    if: github.ref == 'refs/heads/feature/prelogin-service'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked --release --features prelogin-service --target x86_64-pc-windows-msvc
+      - run: cargo build --locked --release --features prelogin-service --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macwin-prelogin-UNVERIFIED-candidate
+          path: target/x86_64-pc-windows-msvc/release/macwin.exe
           if-no-files-found: error

@@ -36,6 +36,10 @@ core-graphics = "0.24"
 core-foundation = "0.10"
 libc = "0.2"
 
+[features]
+# Experimental, explicit administrator installation only; not part of the normal application.
+prelogin-service = ["windows-sys/Win32_System_Services", "windows-sys/Win32_System_StationsAndDesktops", "windows-sys/Win32_System_JobObjects", "windows-sys/Win32_System_SystemServices", "windows-sys/Win32_Security", "windows-sys/Win32_Security_Authorization", "windows-sys/Win32_Storage_FileSystem"]
+
 [profile.release]
 strip = true
 lto = "thin"

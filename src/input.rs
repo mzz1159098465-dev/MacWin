@@ -184,6 +184,98 @@ pub fn accept(mut lane: Lane, flags: u8) -> Result<()> {
     result.and(released)
 }
 
+#[cfg(all(windows, feature = "prelogin-service"))]
+fn prelogin_token_allowed(token: &Option<Token>) -> bool {
+    match token {
+        None => true,
+        Some(Token::MoveMouse(x, y, _)) => x.unsigned_abs() <= 262144 && y.unsigned_abs() <= 262144,
+        Some(Token::Scroll(n, _)) => n.unsigned_abs() <= 120,
+        Some(Token::Button(Button::Left | Button::Right | Button::Middle, _)) => true,
+        Some(Token::Key(Key::Unicode(c), _)) => !c.is_control(),
+        Some(Token::Key(
+            Key::Space
+            | Key::Shift
+            | Key::Control
+            | Key::Alt
+            | Key::Return
+            | Key::Tab
+            | Key::Backspace
+            | Key::Delete
+            | Key::Escape
+            | Key::UpArrow
+            | Key::DownArrow
+            | Key::LeftArrow
+            | Key::RightArrow
+            | Key::Home
+            | Key::End,
+            _,
+        )) => true,
+        _ => false,
+    }
+}
+
+#[cfg(all(test, windows, feature = "prelogin-service"))]
+#[test]
+fn prelogin_allows_only_bounded_interactive_input() {
+    for token in [
+        None,
+        Some(Token::Key(Key::Unicode('a'), Click)),
+        Some(Token::Key(Key::Shift, Press)),
+        Some(Token::Button(Button::Left, Click)),
+        Some(Token::MoveMouse(1200, 800, Coordinate::Abs)),
+    ] {
+        assert!(prelogin_token_allowed(&token));
+    }
+    for token in [
+        Some(Token::Text("test".into())),
+        Some(Token::Raw(12, Press)),
+        Some(Token::Key(Key::Meta, Press)),
+        Some(Token::Key(Key::Unicode('\0'), Click)),
+        Some(Token::MoveMouse(i32::MIN, 0, Coordinate::Rel)),
+        Some(Token::Scroll(i32::MAX, Axis::Vertical)),
+    ] {
+        assert!(!prelogin_token_allowed(&token));
+    }
+}
+
+// Restricted pre-login input only. Never run clipboard, cursor overlay windows,
+// text injection, raw scan codes, or special system shortcuts from this path.
+#[cfg(all(windows, feature = "prelogin-service"))]
+pub fn accept_prelogin(mut lane: Lane, flags: u8, allowed: impl Fn() -> bool) -> Result<()> {
+    anyhow::ensure!(allowed() && flags & crate::pair::INPUT_HEARTBEAT != 0 && flags & 6 == 0);
+    let mut sink = Enigo::new(&Default::default())?;
+    let (w, h) = sink.main_display()?;
+    anyhow::ensure!(w >= 32 && h >= 32);
+    lane.put(w as u64)?;
+    lane.put(h as u64)?;
+    let mut sequence = 0;
+    let mut pressed = PressedInputs::default();
+    let result = (|| -> Result<()> {
+        loop {
+            anyhow::ensure!(allowed());
+            let frame = lane.blob(512)?;
+            anyhow::ensure!(allowed());
+            if frame.is_empty() {
+                sequence += 1;
+                lane.put(sequence)?;
+                continue;
+            }
+            let token: Option<Token> = serde_json::from_slice(&frame)?;
+            if !prelogin_token_allowed(&token) {
+                continue;
+            }
+            pressed.dispatch(token, |token| {
+                anyhow::ensure!(allowed());
+                Ok(sink.execute(token)?)
+            })?;
+        }
+    })();
+    if allowed() {
+        let _ = pressed.dispatch(None, |token| Ok(sink.execute(token)?));
+    }
+    result
+}
+
 fn map(k: K) -> Option<Key> {
     use Key::{
         Alt, Backspace, Control, Delete, DownArrow, LeftArrow, Meta, Return, RightArrow, Shift,

@@ -800,7 +800,17 @@ impl App {
                 if ui.checkbox(&mut s.cfg.auto, "配对后自动连接").changed() {
                     s.save()
                 }
-                if ui.checkbox(&mut self.boot, "开机自启").changed() {
+                if ui
+                    .checkbox(
+                        &mut self.boot,
+                        if cfg!(windows) {
+                            "登录后自启"
+                        } else {
+                            "开机自启"
+                        },
+                    )
+                    .changed()
+                {
                     let result = if self.boot {
                         self.launcher.enable()
                     } else {
