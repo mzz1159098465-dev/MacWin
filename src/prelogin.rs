@@ -697,6 +697,9 @@ fn supervise() -> Result<()> {
                 None => "console_ineligible",
             });
             observed = mode;
+            if mode.is_some() && running.is_none() {
+                retry = Instant::now();
+            }
         }
         if running.as_ref().is_some_and(|(old, old_mode, w)| {
             *old != id
@@ -708,7 +711,7 @@ fn supervise() -> Result<()> {
                 ResetEvent(event.0);
             }
             diagnostic("worker_stopped");
-            retry = Instant::now() + Duration::from_secs(1);
+            retry = Instant::now() + Duration::from_millis(300);
         }
         if running.is_none()
             && Instant::now() >= retry
@@ -730,7 +733,7 @@ fn supervise() -> Result<()> {
             }
             retry = Instant::now() + Duration::from_secs(2);
         }
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(Duration::from_millis(100));
     }
     drop(running);
     unsafe {

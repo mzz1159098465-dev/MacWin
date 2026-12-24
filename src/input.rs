@@ -465,6 +465,7 @@ pub fn control(
     managed: bool,
     flags: u8,
     _mapping: crate::pair::Mapping,
+    recent_reconnect: bool,
 ) -> Result<()> {
     let notify_end = flags & crate::pair::CONTROL_END != 0;
     let heartbeat = flags & crate::pair::INPUT_HEARTBEAT != 0;
@@ -485,7 +486,15 @@ pub fn control(
     };
     #[cfg(target_os = "macos")]
     if managed && let Some(right) = side {
-        return macos::control(lane, right, remote, notify_end, monitor, _mapping);
+        return macos::control(
+            lane,
+            right,
+            remote,
+            notify_end,
+            monitor,
+            _mapping,
+            recent_reconnect,
+        );
     }
     let mut auto = if let Some(right) = side {
         #[cfg(target_os = "macos")]
@@ -494,7 +503,11 @@ pub fn control(
         let mouse = Enigo::new(&Default::default())?;
         let local = mouse.main_display()?;
         anyhow::ensure!(local.0 >= 32 && local.1 >= 32);
-        Some((mouse, Edge::new(right, local, remote)))
+        let mut edge = Edge::new(right, local, remote);
+        if recent_reconnect && managed {
+            edge.arm_for_reconnect();
+        }
+        Some((mouse, edge))
     } else {
         None
     };

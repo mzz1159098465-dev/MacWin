@@ -23,6 +23,12 @@ impl Edge {
             armed: false,
         }
     }
+    // A recent authenticated reconnect may happen while the pointer is already
+    // at the edge. Still require the ordinary dwell; never replay input.
+    pub fn arm_for_reconnect(&mut self) {
+        self.armed = true;
+        self.since = None;
+    }
     pub fn ready(&mut self, (x, y): Point, now: Instant) -> bool {
         let distance = if self.right { self.local.0 - 1 - x } else { x };
         if distance >= 6 {
@@ -62,6 +68,17 @@ impl Edge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recently_reconnected_edge_still_requires_dwell() {
+        let mut e = Edge::new(true, (1920, 1080), (1920, 1080));
+        let now = Instant::now();
+        assert!(!e.ready((1919, 20), now));
+        e.arm_for_reconnect();
+        assert!(!e.ready((1919, 20), now));
+        assert!(e.ready((1919, 20), now + Duration::from_millis(34)));
+        e.enter(20);
+        assert!(!e.ready((1919, 20), now + Duration::from_millis(70)));
+    }
     #[test]
     fn both_sides() {
         for right in [true, false] {

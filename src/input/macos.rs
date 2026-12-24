@@ -436,6 +436,7 @@ pub(super) fn control(
     notify_end: bool,
     monitor: Option<thread::JoinHandle<()>>,
     mapping: Mapping,
+    recent_reconnect: bool,
 ) -> Result<()> {
     let mouse = Pointer::new()?;
     let local = mouse.main_display()?;
@@ -454,10 +455,14 @@ pub(super) fn control(
         }
         pressed.send(&mut lane, None)
     });
+    let mut edge = Edge::new(right, local, remote);
+    if recent_reconnect {
+        edge.arm_for_reconnect();
+    }
     let state = RefCell::new(State {
         mapping,
         mouse,
-        edge: Edge::new(right, local, remote),
+        edge,
         capture: None,
         outgoing,
         next_ping: monitor.is_some().then(Instant::now),

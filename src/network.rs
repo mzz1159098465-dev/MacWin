@@ -135,6 +135,42 @@ fn discover(s: Shared) -> Result<()> {
         }
     }
 }
+// Short retry only for the same, previously live authenticated pairing. No
+// changes to authentication, and no rapid unbounded retries for offline peers.
+#[derive(Default)]
+struct ReconnectPace(Option<(u64, Instant)>);
+impl ReconnectPace {
+    fn arm(&mut self, g: u64, now: Instant) {
+        self.0 = Some((g, now + Duration::from_secs(4)));
+    }
+    fn fast(&self, g: u64, now: Instant) -> bool {
+        self.0
+            .is_some_and(|(generation, until)| generation == g && now < until)
+    }
+    fn delay(&self, g: u64, now: Instant) -> Duration {
+        if self.fast(g, now) {
+            Duration::from_millis(150)
+        } else {
+            Duration::from_millis(2250)
+        }
+    }
+}
+#[test]
+fn reconnect_burst_is_bounded_and_scoped_to_same_generation() {
+    let now = Instant::now();
+    let mut p = ReconnectPace::default();
+    assert_eq!(p.delay(4, now), Duration::from_millis(2250));
+    p.arm(4, now);
+    assert_eq!(
+        p.delay(4, now + Duration::from_secs(3)),
+        Duration::from_millis(150)
+    );
+    assert_eq!(
+        p.delay(4, now + Duration::from_secs(4)),
+        Duration::from_millis(2250)
+    );
+    assert_eq!(p.delay(5, now), Duration::from_millis(2250));
+}
 pub fn start(s: Shared, ctx: eframe::egui::Context) {
     let other = s.clone();
     thread::spawn(move || {
@@ -144,6 +180,7 @@ pub fn start(s: Shared, ctx: eframe::egui::Context) {
     });
     thread::spawn(move || {
         let mut last = None;
+        let mut pace = ReconnectPace::default();
         loop {
             let (c, ip, g, active) = {
                 let st = s.lock().unwrap();
@@ -165,26 +202,38 @@ pub fn start(s: Shared, ctx: eframe::egui::Context) {
                 last = None;
                 let mut st = s.lock().unwrap();
                 st.online = false;
+                if active && c.peer.is_some() {
+                    pace.arm(g, Instant::now());
+                }
                 st.status = "锁屏期间，仅由已授权的登录服务接管".into();
                 drop(st);
-                thread::sleep(Duration::from_millis(200));
+                thread::sleep(Duration::from_millis(80));
                 continue;
             }
             if !active {
                 last = None;
+                pace.0 = None;
                 thread::sleep(Duration::from_millis(200));
                 continue;
             }
-            if let Err(e) = connect(&s, c, ip, g, &mut last, &ctx) {
+            let fast = pace.fast(g, Instant::now());
+            if let Err(e) = connect(&s, c, ip, g, &mut last, &ctx, fast) {
                 let mut st = s.lock().unwrap();
                 if g == st.generation {
+                    if st.online && st.active && st.cfg.peer.is_some() {
+                        pace.arm(g, Instant::now());
+                    }
                     st.online = false;
                     if st.cfg.peer.is_none() {
                         st.status = format!("配对未完成 · {e}");
                         st.prompt = None;
                         st.active = !st.cfg.client;
                     } else {
-                        st.status = format!("等待重连 · {e}");
+                        st.status = if pace.fast(g, Instant::now()) {
+                            "正在快速重连".into()
+                        } else {
+                            format!("等待重连 · {e}")
+                        };
                     }
                 }
                 drop(st);
@@ -193,11 +242,13 @@ pub fn start(s: Shared, ctx: eframe::egui::Context) {
                     last = None;
                     continue;
                 }
-                for _ in 0..15 {
+                let wait = pace.delay(g, Instant::now());
+                let start = Instant::now();
+                while start.elapsed() < wait {
                     if s.lock().unwrap().generation != g {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(150));
+                    thread::sleep(Duration::from_millis(50));
                 }
             }
         }
@@ -219,13 +270,21 @@ fn connect(
     g: u64,
     listener: &mut Option<TcpListener>,
     ctx: &eframe::egui::Context,
+    recent_reconnect: bool,
 ) -> Result<()> {
     let (sock, ip) = if c.client {
         *listener = None;
         let ip = ip.filter(|ip| lan(*ip)).context("请输入局域网 IPv4")?;
         (
-            TcpStream::connect_timeout(&(ip, PORT).into(), Duration::from_secs(3))
-                .context("对方离线或未开启接收")?,
+            TcpStream::connect_timeout(
+                &(ip, PORT).into(),
+                if recent_reconnect {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(3)
+                },
+            )
+            .context("对方离线或未开启接收")?,
             ip,
         )
     } else {
@@ -295,7 +354,7 @@ fn connect(
     if c.client {
         ensure!(lane.number()? == 1)
     }
-    let mut session = Session::launch(&c, flags)?;
+    let mut session = Session::launch(&c, flags, recent_reconnect)?;
     if !c.client {
         session.expect("ready")?;
         lane.put(1)?
@@ -404,7 +463,7 @@ impl Drop for Session {
     }
 }
 impl Session {
-    fn launch(c: &Config, flags: u8) -> Result<Self> {
+    fn launch(c: &Config, flags: u8, recent_reconnect: bool) -> Result<Self> {
         let mut child = Command::new(std::env::current_exe()?)
             .arg("--session")
             .stdin(Stdio::piped())
@@ -421,7 +480,7 @@ impl Session {
         writeln!(
             session.child.stdin.as_mut().unwrap(),
             "{}",
-            serde_json::to_string(&(c, flags))?
+            serde_json::to_string(&(c, flags, recent_reconnect))?
         )?;
         Ok(session)
     }

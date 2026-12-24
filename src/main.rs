@@ -61,7 +61,7 @@ fn main() -> Result<()> {
         }
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
-        let (c, flags): (pair::Config, u8) = serde_json::from_str(&line)?;
+        let (c, flags, recent_reconnect): (pair::Config, u8, bool) = serde_json::from_str(&line)?;
         let peer = c.peer.context("未配对")?;
         // 配置走匿名管道，父进程退出时立即结束共享。
         thread::spawn(|| {
@@ -76,6 +76,7 @@ fn main() -> Result<()> {
             flags,
             true,
             c.mapping,
+            recent_reconnect,
         );
     }
     if a.get(1).map(String::as_str) == Some("key") {
@@ -118,6 +119,7 @@ fn main() -> Result<()> {
             command: pair::CommandMode::Windows,
             ..Default::default()
         },
+        false,
     )
 }
 fn session(
@@ -128,6 +130,7 @@ fn session(
     flags: u8,
     managed: bool,
     mapping: pair::Mapping,
+    recent_reconnect: bool,
 ) -> Result<()> {
     let control = flags & 1 != 0;
     let listener = if client {
@@ -182,7 +185,7 @@ fn session(
             input.timeout(std::time::Duration::from_secs(5))?;
         }
         if client {
-            input::control(input, side, managed, flags, mapping)
+            input::control(input, side, managed, flags, mapping, recent_reconnect)
         } else {
             input::accept(input, flags)
         }
