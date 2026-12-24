@@ -20,9 +20,12 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{CloseHandle, GENERIC_ALL, HANDLE, LocalFree, WAIT_TIMEOUT},
+        Foundation::{
+            CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_ALL, GetLastError, HANDLE, LocalFree,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
         Security::{Authorization::*, *},
-        Storage::FileSystem::{FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT},
+        Storage::FileSystem::{FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, SYNCHRONIZE},
         System::{
             JobObjects::*, RemoteDesktop::*, Services::*, StationsAndDesktops::*, Threading::*,
         },
@@ -32,6 +35,7 @@ use windows_sys::{
 
 const SERVICE_NAME: *const u16 = w!("MacWinPrelogin");
 static STOP: AtomicBool = AtomicBool::new(false);
+const READY_EVENT: *const u16 = w!("Global\\MacWinPreloginSecureDesktopReady-v1");
 
 struct Handle(HANDLE);
 impl Handle {
@@ -274,13 +278,84 @@ fn console_mode(id: u32) -> Option<ConsoleMode> {
 }
 // Only the ordinary Windows receiver needs this. It does not need elevated
 // access or a token from another session; use the state of its own session.
+fn readiness_event() -> Result<Handle> {
+    let mut sd = null_mut();
+    // Ordinary authenticated users can only wait; only SYSTEM and admins can
+    // set/reset. Reject a precreated object rather than trusting its DACL.
+    check(unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;AU)"),
+            1,
+            &mut sd,
+            null_mut(),
+        )
+    })?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let raw = unsafe { CreateEventW(&sa, 1, 0, READY_EVENT) };
+    let error = unsafe { GetLastError() };
+    unsafe {
+        LocalFree(sd);
+    }
+    let h = Handle::new(raw)?;
+    ensure!(error != ERROR_ALREADY_EXISTS, "已存在未验证的交接事件");
+    Ok(h)
+}
+struct ReadyGuard(Handle);
+impl ReadyGuard {
+    fn signal() -> Result<Self> {
+        let h = Handle::new(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, READY_EVENT) })?;
+        check(unsafe { SetEvent(h.0) })?;
+        Ok(Self(h))
+    }
+}
+impl Drop for ReadyGuard {
+    fn drop(&mut self) {
+        unsafe {
+            ResetEvent(self.0.0);
+        }
+    }
+}
 pub fn ordinary_receiver_paused() -> bool {
     let mut id = 0;
-    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut id) } == 0 {
+    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut id) } == 0
+        || !matches!(console_mode(id), Some(ConsoleMode::Locked { .. }))
+    {
         return false;
     }
-    matches!(console_mode(id), Some(ConsoleMode::Locked { .. }))
+    let Ok(h) = Handle::new(unsafe { OpenEventW(SYNCHRONIZE, 0, READY_EVENT) }) else {
+        return false;
+    };
+    (unsafe { WaitForSingleObject(h.0, 0) }) == WAIT_OBJECT_0
 }
+pub fn ordinary_receiver_can_lock() -> bool {
+    let mut id = 0;
+    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut id) } == 0
+        || id == 0
+        || id != unsafe { WTSGetActiveConsoleSessionId() }
+        || !lock_info(id).is_some_and(|(flag, _)| flag == WTS_SESSIONSTATE_UNLOCK as i32)
+    {
+        return false;
+    }
+    if !object_named(unsafe { GetProcessWindowStation() }, "WinSta0")
+        || !object_named(unsafe { GetThreadDesktop(GetCurrentThreadId()) }, "Default")
+    {
+        return false;
+    }
+    let d = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
+    if d.is_null() {
+        return false;
+    }
+    let valid = object_named(d, "Default");
+    unsafe {
+        CloseDesktop(d);
+    }
+    valid
+}
+
 fn owner_sid() -> Result<Option<String>> {
     let path = install_dir()?.join("owner.sid");
     if !path.try_exists()? {
@@ -382,27 +457,73 @@ fn object_named(handle: HANDLE, expected: &str) -> bool {
     let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..n]).eq_ignore_ascii_case(expected)
 }
-fn allowed_here(id: u32, mode: ConsoleMode) -> bool {
+fn desktop_reason(id: u32, mode: ConsoleMode) -> Option<&'static str> {
     if console_mode(id) != Some(mode) {
-        return false;
+        return Some("session_changed");
     }
-    if !object_named(unsafe { GetProcessWindowStation() }, "WinSta0")
-        || !object_named(
-            unsafe { GetThreadDesktop(GetCurrentThreadId()) },
-            "Winlogon",
-        )
-    {
-        return false;
+    if !object_named(unsafe { GetProcessWindowStation() }, "WinSta0") {
+        return Some("station_ineligible");
+    }
+    if !object_named(
+        unsafe { GetThreadDesktop(GetCurrentThreadId()) },
+        "Winlogon",
+    ) {
+        return Some("worker_thread_desktop_ineligible");
     }
     let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
     if desktop.is_null() {
-        return false;
+        return Some("input_desktop_unavailable");
     }
-    let valid = object_named(desktop, "Winlogon");
+    let reason = if object_named(desktop, "Winlogon") {
+        None
+    } else if object_named(desktop, "Default") {
+        Some("input_desktop_default")
+    } else {
+        Some("input_desktop_other")
+    };
     unsafe {
         CloseDesktop(desktop);
     }
-    valid
+    reason
+}
+fn allowed_here(id: u32, mode: ConsoleMode) -> bool {
+    desktop_reason(id, mode).is_none()
+}
+fn wait_desktop(id: u32, mode: ConsoleMode) -> Result<()> {
+    let start = Instant::now();
+    let mut last = None;
+    loop {
+        match desktop_reason(id, mode) {
+            None => return Ok(()),
+            Some(reason) => {
+                if last != Some(reason) {
+                    diagnostic(reason);
+                    last = Some(reason);
+                }
+                ensure!(
+                    console_mode(id) == Some(mode) && start.elapsed() < Duration::from_secs(60),
+                    "安全桌面等待结束"
+                );
+            }
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+fn bind_ready(port: u16, allowed: impl Fn() -> bool) -> Result<TcpListener> {
+    let start = Instant::now();
+    loop {
+        ensure!(allowed(), "安全桌面已切换");
+        match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
+            Ok(l) => return Ok(l),
+            Err(e)
+                if e.kind() == io::ErrorKind::AddrInUse
+                    && start.elapsed() < Duration::from_secs(12) =>
+            {
+                thread::sleep(Duration::from_millis(100))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 fn status(h: SERVICE_STATUS_HANDLE, state: u32, code: u32) {
@@ -541,6 +662,7 @@ fn supervise() -> Result<()> {
     // Validate the protected configuration before accepting connections.
     config()?;
     let owner = owner_sid()?;
+    let event = readiness_event()?;
     let mut running: Option<(u32, ConsoleMode, Worker)> = None;
     let mut retry = Instant::now();
     let mut observed = None;
@@ -562,6 +684,9 @@ fn supervise() -> Result<()> {
                 || unsafe { WaitForSingleObject(w.process.0, 0) } != WAIT_TIMEOUT
         }) {
             running.take();
+            unsafe {
+                ResetEvent(event.0);
+            }
             diagnostic("worker_stopped");
             retry = Instant::now() + Duration::from_secs(1);
         }
@@ -588,6 +713,9 @@ fn supervise() -> Result<()> {
         thread::sleep(Duration::from_millis(200));
     }
     drop(running);
+    unsafe {
+        ResetEvent(event.0);
+    }
     Ok(())
 }
 fn config() -> Result<pair::Config> {
@@ -645,14 +773,12 @@ pub fn worker() -> Result<()> {
     let mode = eligible(id, owner.as_deref())
         .context("未授权的控制台状态")
         .inspect_err(|_| diagnostic("worker_session_ineligible"))?;
-    if !allowed_here(id, mode) {
-        diagnostic("worker_desktop_ineligible");
-        anyhow::bail!("未授权的安全桌面");
-    }
+    wait_desktop(id, mode)?;
+    let _ready = ReadyGuard::signal()?;
     diagnostic("worker_desktop_ready");
     let mut c = config()?;
     let peer = c.peer.as_ref().unwrap().ip;
-    let listen = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 47832))
+    let listen = bind_ready(47832, || allowed_here(id, mode))
         .inspect_err(|_| diagnostic("control_bind_failed"))?;
     diagnostic("control_listening");
     let socket = accept_peer(&listen, peer, || allowed_here(id, mode))?;
@@ -665,7 +791,7 @@ pub fn worker() -> Result<()> {
     );
     control.read(&mut c.peer.as_mut().unwrap().key)?;
     let key = c.peer.as_ref().unwrap().key;
-    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 47831))?;
+    let listener = bind_ready(47831, || allowed_here(id, mode))?;
     control.put(1)?;
     let alive = Arc::new(AtomicBool::new(true));
     let monitor = alive.clone();

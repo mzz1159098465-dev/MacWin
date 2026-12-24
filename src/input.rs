@@ -149,6 +149,31 @@ fn read_ack(lane: &mut Lane, expected: u64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(windows, feature = "prelogin-service"))]
+fn lock_chord(pressed: &PressedInputs, token: &Option<Token>) -> bool {
+    matches!(
+        token,
+        Some(Token::Key(Key::Unicode('l' | 'L'), Press | Click))
+    ) && pressed.keys.as_slice() == [Key::Meta]
+        && pressed.raw_keys.is_empty()
+        && pressed.buttons.is_empty()
+}
+#[cfg(all(test, windows, feature = "prelogin-service"))]
+#[test]
+fn lock_chord_requires_explicit_meta_l() {
+    let mut p = PressedInputs::default();
+    let t = Some(Token::Key(Key::Unicode('l'), Press));
+    assert!(!lock_chord(&p, &t));
+    p.keys.push(Key::Meta);
+    assert!(lock_chord(&p, &t));
+    assert!(!lock_chord(
+        &p,
+        &Some(Token::Key(Key::Unicode('l'), Release))
+    ));
+    p.keys.push(Key::Control);
+    assert!(!lock_chord(&p, &t));
+}
+
 pub fn accept(mut lane: Lane, flags: u8) -> Result<()> {
     let heartbeat = flags & crate::pair::INPUT_HEARTBEAT != 0;
     let mut sequence = 0;
@@ -167,6 +192,16 @@ pub fn accept(mut lane: Lane, flags: u8) -> Result<()> {
                 continue;
             };
             let token = serde_json::from_slice(&frame)?;
+            #[cfg(all(windows, feature = "prelogin-service"))]
+            if lock_chord(&pressed, &token) && crate::prelogin::ordinary_receiver_can_lock() {
+                // The authenticated peer explicitly pressed Win+L. Windows' own
+                // lock API is more reliable than synthesized shell shortcuts.
+                // Never call it from the prelogin / privileged input path.
+                pressed.dispatch(None, |token| Ok(sink.execute(token)?))?;
+                let ok = unsafe { windows_sys::Win32::System::Shutdown::LockWorkStation() };
+                anyhow::ensure!(ok != 0, "Windows 拒绝锁屏请求");
+                continue;
+            }
             #[cfg(windows)]
             let change = match &token {
                 Some(Token::MoveMouse(..)) => Some(true),
