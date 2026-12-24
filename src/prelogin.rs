@@ -250,7 +250,7 @@ fn lock_info(id: u32) -> Option<(i32, i64)> {
             return None;
         }
         let data = unsafe { info.Data.WTSInfoExLevel1 };
-        if data.SessionId != id || data.SessionState != WTSActive {
+        if data.SessionId != id || data.SessionState != WTSActive || data.UserName[0] == 0 {
             return None;
         }
         Some((data.SessionFlags, data.LogonTime))
@@ -457,8 +457,28 @@ fn object_named(handle: HANDLE, expected: &str) -> bool {
     let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..n]).eq_ignore_ascii_case(expected)
 }
+// For a previously authenticated locked session, WTSInfoEx already includes
+// the session ID, active state, user presence, exact login timestamp and lock
+// flag. Re-query it on every injected event, without three redundant WTS RPCs.
+// Cold boot retains the independent no-user and connection-state checks.
+fn mode_is_current(id: u32, mode: ConsoleMode) -> bool {
+    if id == 0 || id == u32::MAX || id != unsafe { WTSGetActiveConsoleSessionId() } {
+        return false;
+    }
+    match mode {
+        ConsoleMode::Locked { logon_time } => {
+            lock_info(id) == Some((WTS_SESSIONSTATE_LOCK as i32, logon_time))
+        }
+        ConsoleMode::BeforeLogon => console_mode(id) == Some(mode),
+    }
+}
+pub(crate) fn diagnostic_display(width: i32, height: i32, per_monitor: bool) {
+    diagnostic(&format!(
+        "display_{width}x{height}_per_monitor_{per_monitor}"
+    ));
+}
 fn desktop_reason(id: u32, mode: ConsoleMode) -> Option<&'static str> {
-    if console_mode(id) != Some(mode) {
+    if !mode_is_current(id, mode) {
         return Some("session_changed");
     }
     if !object_named(unsafe { GetProcessWindowStation() }, "WinSta0") {
@@ -501,7 +521,7 @@ fn wait_desktop(id: u32, mode: ConsoleMode) -> Result<()> {
                     last = Some(reason);
                 }
                 ensure!(
-                    console_mode(id) == Some(mode) && start.elapsed() < Duration::from_secs(60),
+                    mode_is_current(id, mode) && start.elapsed() < Duration::from_secs(60),
                     "安全桌面等待结束"
                 );
             }

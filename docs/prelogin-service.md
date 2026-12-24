@@ -27,3 +27,7 @@
 5. 仅在以上通过、审核安装/撤销路径且拥有独立恢复通道后，才在隔离测试机上改成自动启动并进行真正的冷启动验收。最后再考虑 30.90 的维护窗口和正式发布。没有真实登录前输入证据，不能把候选当已修复。
 
 参考：[Microsoft PowerToys Mouse Without Borders 的服务模式](https://learn.microsoft.com/en-us/windows/powertoys/mouse-without-borders)、[Windows 服务和交互会话隔离](https://learn.microsoft.com/en-us/windows/win32/services/interactive-services)、[Windows Desktops](https://learn.microsoft.com/en-us/windows/win32/winstation/desktops)、[SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)。
+
+## 密码界面鼠标一致性
+
+普通接收线程与登录安全桌面接收线程均显式使用每监视器 DPI 感知的线程坐标，不修改系统 DPI、鼠标速度或加速度。锁屏实际输入仍在每次事件发送前验证当前物理控制台、相同登录时间、明确锁屏标记和当前 Winlogon 输入桌面，只合并重复 WTS 查询。心跳和释放批次也会核验。诊断记录仅包含一次连接的屏幕宽高与 DPI 感知状态，不记录输入坐标或按键。验收时分别比较相同移动距离的最终位置和停手后的滞后，不把编译通过当作体验验收。

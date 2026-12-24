@@ -174,10 +174,43 @@ fn lock_chord_requires_explicit_meta_l() {
     assert!(!lock_chord(&p, &t));
 }
 
+// Match the coordinate spaces of the user and SYSTEM receiver threads. This
+// is a thread-local setting only; it does not modify Windows display scaling
+// or the user's pointer speed/acceleration configuration.
+#[cfg(windows)]
+struct DpiScope(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
+#[cfg(windows)]
+impl DpiScope {
+    fn new() -> Self {
+        use windows_sys::Win32::UI::HiDpi::*;
+        Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
+    }
+    #[cfg(feature = "prelogin-service")]
+    fn per_monitor(&self) -> bool {
+        use windows_sys::Win32::UI::HiDpi::*;
+        unsafe {
+            GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext())
+                == DPI_AWARENESS_PER_MONITOR_AWARE
+        }
+    }
+}
+#[cfg(windows)]
+impl Drop for DpiScope {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(self.0);
+            }
+        }
+    }
+}
+
 pub fn accept(mut lane: Lane, flags: u8) -> Result<()> {
     let heartbeat = flags & crate::pair::INPUT_HEARTBEAT != 0;
     let mut sequence = 0;
     eprintln!("已允许配对电脑控制本机，Ctrl+C 停止");
+    #[cfg(windows)]
+    let _dpi = DpiScope::new();
     let mut sink = Enigo::new(&Default::default())?;
     let (w, h) = sink.main_display()?;
     lane.put(w as u64)?;
@@ -278,35 +311,49 @@ fn prelogin_allows_only_bounded_interactive_input() {
 #[cfg(all(windows, feature = "prelogin-service"))]
 pub fn accept_prelogin(mut lane: Lane, flags: u8, allowed: impl Fn() -> bool) -> Result<()> {
     anyhow::ensure!(allowed() && flags & crate::pair::INPUT_HEARTBEAT != 0 && flags & 6 == 0);
+    let dpi = DpiScope::new();
     let mut sink = Enigo::new(&Default::default())?;
     let (w, h) = sink.main_display()?;
     anyhow::ensure!(w >= 32 && h >= 32);
+    crate::prelogin::diagnostic_display(w, h, dpi.per_monitor());
     lane.put(w as u64)?;
     lane.put(h as u64)?;
     let mut sequence = 0;
     let mut pressed = PressedInputs::default();
     let result = (|| -> Result<()> {
         loop {
-            anyhow::ensure!(allowed());
+            // Network reads are bounded by the heartbeat timeout. Never inject
+            // based on the state before reading the network: check immediately
+            // before each event instead (and again for each batch release).
             let frame = lane.blob(512)?;
-            anyhow::ensure!(allowed());
             if frame.is_empty() {
+                anyhow::ensure!(allowed());
                 sequence += 1;
                 lane.put(sequence)?;
                 continue;
             }
             let token: Option<Token> = serde_json::from_slice(&frame)?;
             if !prelogin_token_allowed(&token) {
+                anyhow::ensure!(allowed());
                 continue;
             }
-            pressed.dispatch(token, |token| {
+            if token.is_some() {
                 anyhow::ensure!(allowed());
-                Ok(sink.execute(token)?)
-            })?;
+                pressed.dispatch(token, |token| Ok(sink.execute(token)?))?;
+            } else {
+                anyhow::ensure!(allowed());
+                pressed.dispatch(None, |token| {
+                    anyhow::ensure!(allowed());
+                    Ok(sink.execute(token)?)
+                })?;
+            }
         }
     })();
     if allowed() {
-        let _ = pressed.dispatch(None, |token| Ok(sink.execute(token)?));
+        let _ = pressed.dispatch(None, |token| {
+            anyhow::ensure!(allowed());
+            Ok(sink.execute(token)?)
+        });
     }
     result
 }
