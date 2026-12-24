@@ -8,7 +8,8 @@ param(
     [Parameter(Mandatory=$true)][string]$ConfigPath,
     [Parameter(Mandatory=$true)][string]$PeerIP,
     [Parameter(Mandatory=$true)][string]$LocalIP,
-    [Parameter(Mandatory=$true)][switch]$ApproveManualCandidate
+    [Parameter(Mandatory=$true)][switch]$ApproveManualCandidate,
+    [string]$WindowsAccount
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -17,6 +18,7 @@ $rule = 'MacWinPreloginCandidate'
 $root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'MacWin-Prelogin'
 $binary = Join-Path $root 'MacWin.exe'
 $config = Join-Path $root 'device.json'
+$ownerSidFile = Join-Path $root 'owner.sid'
 $admin = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -41,6 +43,12 @@ if ((Get-Item -LiteralPath $ConfigPath).Length -gt 16384) { throw 'Unexpected co
 $bytes = [IO.File]::ReadAllBytes($ConfigPath)
 $d=[Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
 if($d.client -ne $false -or $d.auto -ne $true -or $d.input -ne $true -or !$d.peer -or $d.peer.ip -ne $PeerIP -or $d.peer.key.Count -ne 32) { throw 'The existing receiver pairing does not match the explicitly authorized peer.' }
+$ownerSid=$null
+if($WindowsAccount){
+    $console=(Get-CimInstance Win32_ComputerSystem).UserName
+    if(!$console -or $console -ne $WindowsAccount){throw 'Lock-screen owner must be the explicitly authorized current console account.'}
+    $ownerSid=([Security.Principal.NTAccount]::new($WindowsAccount)).Translate([Security.Principal.SecurityIdentifier]).Value
+}
 function Set-PrivateAcl([string]$path,[bool]$directory) {
     if($directory) { $acl=[Security.AccessControl.DirectorySecurity]::new() } else { $acl=[Security.AccessControl.FileSecurity]::new() }
     $acl.SetAccessRuleProtection($true,$false)
@@ -71,6 +79,7 @@ try {
     if((Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash -ne $ExpectedSha256){throw 'Installed binary hash mismatch.'}
     [IO.File]::WriteAllBytes($config,$bytes)
     Set-PrivateAcl $config $false
+    if($ownerSid){[IO.File]::WriteAllText($ownerSidFile,$ownerSid,[Text.Encoding]::ASCII);Set-PrivateAcl $ownerSidFile $false}
     [Array]::Clear($bytes,0,$bytes.Length)
     $d=$null
     # No broad firewall change: this binary and these two TCP ports, one

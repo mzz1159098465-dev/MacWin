@@ -160,6 +160,16 @@ pub fn start(s: Shared, ctx: eframe::egui::Context) {
                     st.active,
                 )
             };
+            #[cfg(all(windows, feature = "prelogin-service"))]
+            if !c.client && crate::prelogin::ordinary_receiver_paused() {
+                last = None;
+                let mut st = s.lock().unwrap();
+                st.online = false;
+                st.status = "锁屏期间，仅由已授权的登录服务接管".into();
+                drop(st);
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            }
             if !active {
                 last = None;
                 thread::sleep(Duration::from_millis(200));
@@ -178,6 +188,11 @@ pub fn start(s: Shared, ctx: eframe::egui::Context) {
                     }
                 }
                 drop(st);
+                #[cfg(all(windows, feature = "prelogin-service"))]
+                if crate::prelogin::ordinary_receiver_paused() {
+                    last = None;
+                    continue;
+                }
                 for _ in 0..15 {
                     if s.lock().unwrap().generation != g {
                         break;
@@ -189,7 +204,12 @@ pub fn start(s: Shared, ctx: eframe::egui::Context) {
     });
 }
 fn current(s: &Shared, g: u64) -> Result<()> {
-    ensure!(s.lock().unwrap().generation == g, "已停止");
+    let state = s.lock().unwrap();
+    ensure!(state.generation == g, "已停止");
+    #[cfg(all(windows, feature = "prelogin-service"))]
+    if !state.cfg.client && crate::prelogin::ordinary_receiver_paused() {
+        anyhow::bail!("已锁屏，暂停普通共享");
+    }
     Ok(())
 }
 fn connect(

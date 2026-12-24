@@ -183,9 +183,8 @@ fn install_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-// Fail closed on session transitions, query errors, remote sessions, and any
-// signed-in user (including locked users and UAC prompts). The first release
-// candidate only targets the physical console before initial sign-in.
+// Fail closed on session transitions, query errors, remote sessions, unlocked
+// users and UAC. A locked session additionally needs a protected owner SID.
 fn query_session<T>(
     id: u32,
     class: WTS_INFO_CLASS,
@@ -208,21 +207,159 @@ fn query_session<T>(
     }
     value
 }
-fn permits_console(id: u32, active: u32, state: Option<i32>, no_user: Option<bool>) -> bool {
-    id != 0
-        && id != u32::MAX
-        && id == active
-        && state.is_some_and(|s| s == WTSActive || s == WTSConnected)
-        && no_user == Some(true)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConsoleMode {
+    BeforeLogon,
+    Locked { logon_time: i64 },
 }
-fn before_logon(id: u32) -> bool {
+
+fn classify_console(
+    id: u32,
+    active: u32,
+    state: Option<i32>,
+    no_user: Option<bool>,
+    lock: Option<(i32, i64)>,
+) -> Option<ConsoleMode> {
+    if id == 0
+        || id == u32::MAX
+        || id != active
+        || !state.is_some_and(|s| s == WTSActive || s == WTSConnected)
+    {
+        return None;
+    }
+    match no_user {
+        Some(true) => Some(ConsoleMode::BeforeLogon),
+        Some(false) if state == Some(WTSActive) => lock.and_then(|(flag, time)| {
+            (flag == WTS_SESSIONSTATE_LOCK as i32 && time > 0)
+                .then_some(ConsoleMode::Locked { logon_time: time })
+        }),
+        _ => None,
+    }
+}
+fn lock_info(id: u32) -> Option<(i32, i64)> {
+    query_session(id, WTSSessionInfoEx, |p, n| {
+        if (n as usize) < size_of::<WTSINFOEXW>() {
+            return None;
+        }
+        let info = unsafe { p.cast::<WTSINFOEXW>().read_unaligned() };
+        if info.Level != 1 {
+            return None;
+        }
+        let data = unsafe { info.Data.WTSInfoExLevel1 };
+        if data.SessionId != id || data.SessionState != WTSActive {
+            return None;
+        }
+        Some((data.SessionFlags, data.LogonTime))
+    })
+}
+fn console_mode(id: u32) -> Option<ConsoleMode> {
     let state = query_session(id, WTSConnectState, |p, n| {
         (n == 4).then(|| unsafe { p.cast::<i32>().read_unaligned() })
     });
-    let empty = query_session(id, WTSUserName, |p, n| {
+    let no_user = query_session(id, WTSUserName, |p, n| {
         (n >= 2 && n % 2 == 0).then(|| unsafe { p.cast::<u16>().read_unaligned() == 0 })
     });
-    permits_console(id, unsafe { WTSGetActiveConsoleSessionId() }, state, empty)
+    let lock = if no_user == Some(false) {
+        lock_info(id)
+    } else {
+        None
+    };
+    classify_console(
+        id,
+        unsafe { WTSGetActiveConsoleSessionId() },
+        state,
+        no_user,
+        lock,
+    )
+}
+// Only the ordinary Windows receiver needs this. It does not need elevated
+// access or a token from another session; use the state of its own session.
+pub fn ordinary_receiver_paused() -> bool {
+    let mut id = 0;
+    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut id) } == 0 {
+        return false;
+    }
+    matches!(console_mode(id), Some(ConsoleMode::Locked { .. }))
+}
+fn owner_sid() -> Result<Option<String>> {
+    let path = install_dir()?.join("owner.sid");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    require_private(&path, false)?;
+    let sid = std::fs::read_to_string(path)?;
+    let sid = sid.trim();
+    ensure!(
+        sid.len() <= 184
+            && sid.starts_with("S-1-")
+            && sid
+                .bytes()
+                .all(|c| c == b'S' || c == b'-' || c.is_ascii_digit()),
+        "锁屏授权 SID 无效"
+    );
+    Ok(Some(sid.into()))
+}
+fn matches_owner(id: u32, owner: &str) -> bool {
+    let mut expected = null_mut();
+    if unsafe { ConvertStringSidToSidW(wide(owner.as_ref()).as_ptr(), &mut expected) } == 0 {
+        return false;
+    }
+    let answer = (|| -> Result<bool> {
+        let mut raw = null_mut();
+        check(unsafe { WTSQueryUserToken(id, &mut raw) })?;
+        let token = Handle::new(raw)?;
+        let mut n = 0;
+        unsafe {
+            GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut n);
+        }
+        ensure!(n as usize >= size_of::<TOKEN_USER>());
+        let mut buf = vec![0usize; (n as usize).div_ceil(size_of::<usize>())];
+        check(unsafe {
+            GetTokenInformation(token.0, TokenUser, buf.as_mut_ptr().cast(), n, &mut n)
+        })?;
+        let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+        Ok(unsafe { EqualSid(user.User.Sid, expected) } != 0)
+    })()
+    .unwrap_or(false);
+    unsafe {
+        LocalFree(expected);
+    }
+    answer
+}
+fn authorize_mode(mode: ConsoleMode, owner_matches: bool) -> Option<ConsoleMode> {
+    match mode {
+        ConsoleMode::BeforeLogon => Some(mode),
+        ConsoleMode::Locked { .. } if owner_matches => Some(mode),
+        _ => None,
+    }
+}
+fn eligible(id: u32, owner: Option<&str>) -> Option<ConsoleMode> {
+    let mode = console_mode(id)?;
+    let authorized = matches!(mode, ConsoleMode::Locked { .. })
+        && owner.is_some_and(|sid| matches_owner(id, sid));
+    authorize_mode(mode, authorized)
+}
+// Static phase identifiers only, never data, credentials, IPs or key material.
+fn diagnostic(stage: &str) {
+    use std::io::Write;
+    if let Ok(root) = install_dir() {
+        let path = root.join("status.log");
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if !meta.is_file()
+                || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                || meta.len() > 65536
+            {
+                return;
+            }
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "{}", stage);
+        }
+    }
 }
 fn object_named(handle: HANDLE, expected: &str) -> bool {
     if handle.is_null() {
@@ -245,8 +382,8 @@ fn object_named(handle: HANDLE, expected: &str) -> bool {
     let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..n]).eq_ignore_ascii_case(expected)
 }
-fn allowed_here(id: u32) -> bool {
-    if !before_logon(id) {
+fn allowed_here(id: u32, mode: ConsoleMode) -> bool {
+    if console_mode(id) != Some(mode) {
         return false;
     }
     if !object_named(unsafe { GetProcessWindowStation() }, "WinSta0")
@@ -318,8 +455,8 @@ struct Worker {
     process: Handle,
     _job: Handle,
 }
-fn spawn_worker(id: u32) -> Result<Worker> {
-    ensure!(before_logon(id));
+fn spawn_worker(id: u32, mode: ConsoleMode, owner: Option<&str>) -> Result<Worker> {
+    ensure!(eligible(id, owner) == Some(mode));
     let original = current_token(TOKEN_QUERY | TOKEN_DUPLICATE)?;
     let mut token = null_mut();
     check(unsafe {
@@ -403,21 +540,48 @@ fn supervise() -> Result<()> {
     install_dir()?;
     // Validate the protected configuration before accepting connections.
     config()?;
-    let mut running: Option<(u32, Worker)> = None;
+    let owner = owner_sid()?;
+    let mut running: Option<(u32, ConsoleMode, Worker)> = None;
     let mut retry = Instant::now();
+    let mut observed = None;
+    diagnostic("service_ready");
     while !STOP.load(Ordering::Acquire) {
         let id = unsafe { WTSGetActiveConsoleSessionId() };
-        if running.as_ref().is_some_and(|(old, w)| {
+        let mode = eligible(id, owner.as_deref());
+        if mode != observed {
+            diagnostic(match mode {
+                Some(ConsoleMode::BeforeLogon) => "console_before_logon",
+                Some(ConsoleMode::Locked { .. }) => "console_locked",
+                None => "console_ineligible",
+            });
+            observed = mode;
+        }
+        if running.as_ref().is_some_and(|(old, old_mode, w)| {
             *old != id
-                || !before_logon(id)
+                || Some(*old_mode) != mode
                 || unsafe { WaitForSingleObject(w.process.0, 0) } != WAIT_TIMEOUT
         }) {
-            running.take(); // job close stops its only worker
-            retry = Instant::now() + Duration::from_secs(2);
+            running.take();
+            diagnostic("worker_stopped");
+            retry = Instant::now() + Duration::from_secs(1);
         }
-        if running.is_none() && before_logon(id) && Instant::now() >= retry {
-            if let Ok(w) = spawn_worker(id) {
-                running = Some((id, w));
+        if running.is_none()
+            && Instant::now() >= retry
+            && let Some(mode) = mode
+        {
+            match spawn_worker(id, mode, owner.as_deref()) {
+                Ok(w) => {
+                    running = Some((id, mode, w));
+                    diagnostic("worker_spawned");
+                }
+                Err(e) => {
+                    if let Some(code) = e.downcast_ref::<io::Error>().and_then(|e| e.raw_os_error())
+                    {
+                        diagnostic(&format!("worker_spawn_failed_win32_{code}"));
+                    } else {
+                        diagnostic("worker_spawn_failed");
+                    }
+                }
             }
             retry = Instant::now() + Duration::from_secs(2);
         }
@@ -477,12 +641,24 @@ pub fn worker() -> Result<()> {
     require_system()?;
     let mut id = 0;
     check(unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut id) })?;
-    ensure!(allowed_here(id), "仅限未登录的物理控制台");
+    let owner = owner_sid()?;
+    let mode = eligible(id, owner.as_deref())
+        .context("未授权的控制台状态")
+        .inspect_err(|_| diagnostic("worker_session_ineligible"))?;
+    if !allowed_here(id, mode) {
+        diagnostic("worker_desktop_ineligible");
+        anyhow::bail!("未授权的安全桌面");
+    }
+    diagnostic("worker_desktop_ready");
     let mut c = config()?;
     let peer = c.peer.as_ref().unwrap().ip;
-    let listen = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 47832))?;
-    let socket = accept_peer(&listen, peer, || allowed_here(id))?;
-    let (mut control, flags) = pair::authenticate(socket, &c)?;
+    let listen = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 47832))
+        .inspect_err(|_| diagnostic("control_bind_failed"))?;
+    diagnostic("control_listening");
+    let socket = accept_peer(&listen, peer, || allowed_here(id, mode))?;
+    let (mut control, flags) =
+        pair::authenticate(socket, &c).inspect_err(|_| diagnostic("peer_auth_failed"))?;
+    diagnostic("peer_authenticated");
     ensure!(
         flags & (1 | pair::INPUT_HEARTBEAT) == (1 | pair::INPUT_HEARTBEAT) && flags & 6 == 0,
         "仅允许认证的键鼠连接"
@@ -502,7 +678,7 @@ pub fn worker() -> Result<()> {
         })();
         monitor.store(false, Ordering::Release);
     });
-    let allowed = || alive.load(Ordering::Acquire) && allowed_here(id);
+    let allowed = || alive.load(Ordering::Acquire) && allowed_here(id, mode);
     let mut context = vec![0, 1, 2];
     let mut lanes = Vec::new();
     for n in 0..3 {
@@ -520,6 +696,7 @@ pub fn worker() -> Result<()> {
     drop(listener);
     // The first two authenticated lanes are retained only for compatibility.
     // Nothing reads clipboard/file payloads or invokes the clipboard subsystem.
+    diagnostic("input_lanes_ready");
     let input = lanes.pop().unwrap();
     crate::input::accept_prelogin(input, flags, allowed)
 }
@@ -570,19 +747,43 @@ mod tests {
         }
     }
     #[test]
+    fn locked_session_requires_exact_owner() {
+        let locked = ConsoleMode::Locked { logon_time: 123 };
+        assert_eq!(authorize_mode(locked, false), None);
+        assert_eq!(authorize_mode(locked, true), Some(locked));
+        assert_eq!(
+            authorize_mode(ConsoleMode::BeforeLogon, false),
+            Some(ConsoleMode::BeforeLogon)
+        );
+    }
+    #[test]
     fn console_policy_fails_closed() {
-        assert!(permits_console(2, 2, Some(WTSActive), Some(true)));
-        assert!(permits_console(2, 2, Some(WTSConnected), Some(true)));
-        for (id, active, state, user) in [
-            (0, 0, Some(WTSActive), Some(true)),
-            (u32::MAX, u32::MAX, Some(WTSActive), Some(true)),
-            (2, 3, Some(WTSActive), Some(true)),
-            (2, 2, Some(WTSDisconnected), Some(true)),
-            (2, 2, Some(WTSActive), Some(false)),
-            (2, 2, Some(WTSActive), None),
-            (2, 2, None, Some(true)),
+        assert_eq!(
+            classify_console(2, 2, Some(WTSActive), Some(true), None),
+            Some(ConsoleMode::BeforeLogon)
+        );
+        assert_eq!(
+            classify_console(2, 2, Some(WTSConnected), Some(true), None),
+            Some(ConsoleMode::BeforeLogon)
+        );
+        assert_eq!(
+            classify_console(2, 2, Some(WTSActive), Some(false), Some((0, 123))),
+            Some(ConsoleMode::Locked { logon_time: 123 })
+        );
+        for (id, active, state, user, lock) in [
+            (0, 0, Some(WTSActive), Some(true), None),
+            (u32::MAX, u32::MAX, Some(WTSActive), Some(true), None),
+            (2, 3, Some(WTSActive), Some(true), None),
+            (2, 2, Some(WTSDisconnected), Some(true), None),
+            (2, 2, Some(WTSActive), Some(false), Some((1, 123))),
+            (2, 2, Some(WTSActive), Some(false), Some((-1, 123))),
+            (2, 2, Some(WTSActive), Some(false), Some((0, 0))),
+            (2, 2, Some(WTSConnected), Some(false), Some((0, 123))),
+            (2, 2, Some(WTSActive), None, Some((0, 123))),
+            (2, 2, None, Some(true), None),
+            (2, 2, Some(WTSActive), Some(false), None),
         ] {
-            assert!(!permits_console(id, active, state, user));
+            assert_eq!(classify_console(id, active, state, user, lock), None);
         }
     }
 }
