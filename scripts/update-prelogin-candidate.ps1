@@ -1,4 +1,4 @@
-# Updates ONLY the explicitly installed, manual candidate and its existing
+# Updates ONLY the explicitly installed candidate and its existing
 # receiver app / scheduled task. Keeps rollback copies and the original pairing.
 [CmdletBinding()]
 param(
@@ -41,7 +41,7 @@ if([MacWinConsoleState]::LockFlag() -lt 0){throw 'Unable to verify current conso
 $root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'MacWin-Prelogin'
 $program=Join-Path $root 'MacWin.exe';$ownerFile=Join-Path $root 'owner.sid'
 $name='MacWinPrelogin'; $service=Get-CimInstance Win32_Service -Filter "Name='$name'"
-if(!$service -or $service.StartMode -ne 'Manual' -or $service.StartName -ne 'LocalSystem' -or $service.PathName -ne ('"{0}" --prelogin-service' -f $program)){throw 'Existing service does not match the manual candidate.'}
+if(!$service -or $service.StartMode -notin @('Manual','Auto') -or $service.StartName -ne 'LocalSystem' -or $service.PathName -ne ('"{0}" --prelogin-service' -f $program)){throw 'Existing service does not match the explicitly installed candidate.'}
 $task=Get-ScheduledTask -TaskName $TaskName
 if(@($task.Actions).Count -ne 1 -or $task.Actions[0].Execute.Trim('"') -ne $ExistingApplication){throw 'Existing receiver scheduled task does not match.'}
 foreach($path in @($root,$program,$ExistingApplication,$BinaryPath,(Join-Path $root 'device.json'))){$i=Get-Item -LiteralPath $path;if($i.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Reparse point rejected.'}}
